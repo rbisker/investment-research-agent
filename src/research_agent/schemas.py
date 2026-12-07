@@ -1,0 +1,183 @@
+"""Strict Pydantic v2 data contracts and LangGraph state schema."""
+
+from __future__ import annotations
+
+import operator
+from typing import Annotated, Literal, TypedDict
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class AdjustmentLineItem(BaseModel):
+    """Single non-GAAP reconciliation line item evaluated under house accounting rules."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_name: str = Field(
+        ...,
+        description="Name of the non-GAAP adjustment line item (e.g., 'Stock-based compensation').",
+    )
+    amount_millions: float = Field(
+        ...,
+        description="Dollar amount of the adjustment in millions.",
+    )
+    treatment: Literal["ADDED_BACK", "DEDUCTED_AS_REAL_COST", "EXCLUDED"] = Field(
+        ...,
+        description=(
+            "House accounting treatment applied to this line item: "
+            "'ADDED_BACK' for valid non-recurring items, "
+            "'DEDUCTED_AS_REAL_COST' for real economic expenses like SBC, or "
+            "'EXCLUDED' when disallowed from add-backs."
+        ),
+    )
+    rationale: str = Field(
+        ...,
+        description="Institutional justification for the chosen accounting treatment.",
+    )
+    filing_citation: str = Field(
+        ...,
+        description="Exact filing section, table, or footnote citation supporting the figure.",
+    )
+
+
+class NormalizedFinancials(BaseModel):
+    """Normalized institutional financial summary derived from SEC filings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str = Field(..., description="Equity ticker symbol (e.g., 'ACME').")
+    period: str = Field(..., description="Reporting period covered by the filing (e.g., 'Q3 2026').")
+    gaap_operating_income: float = Field(
+        ...,
+        description="Reported GAAP operating income (EBIT) in millions.",
+    )
+    house_adjusted_ebit: float = Field(
+        ...,
+        description="House-normalized EBIT in millions after applying strict add-back discipline.",
+    )
+    house_free_cash_flow: float = Field(
+        ...,
+        description="House-normalized Free Cash Flow in millions after treating SBC as a real cost.",
+    )
+    adjustments: list[AdjustmentLineItem] = Field(
+        ...,
+        description="Itemized reconciliation of management non-GAAP adjustments under house rules.",
+    )
+    accounting_red_flags: list[str] = Field(
+        ...,
+        description="Identified accounting, working-capital, or disclosure red flags.",
+    )
+    extra_metrics: dict[str, float] = Field(
+        default_factory=dict,
+        description="Additional filing-specific numeric KPIs such as DSO, RPO, or deferred revenue",
+    )
+
+
+class TranscriptSignal(BaseModel):
+    """Specific qualitative or quantitative signal extracted from an earnings call transcript."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    topic: str = Field(..., description="Subject area of the commentary (e.g., 'Net Dollar Retention').")
+    signal_type: Literal[
+        "BULLISH_CONFIRMATION",
+        "HEDGING_LANGUAGE",
+        "EVASIVE_QA",
+        "GUIDANCE_CAVEAT",
+    ] = Field(
+        ...,
+        description="Classification of management's communication pattern.",
+    )
+    quote: str = Field(..., description="Verbatim excerpt from the earnings transcript.")
+    speaker: str = Field(..., description="Name and/or title of the speaker (e.g., 'CFO').")
+    analytical_implication: str = Field(
+        ...,
+        description="Interpretation of what this signal implies for business fundamentals or thesis risk.",
+    )
+
+
+class TranscriptAnalysis(BaseModel):
+    """Structured analysis of management tone and Q&A credibility in an earnings call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str = Field(..., description="Equity ticker symbol.")
+    overall_tone_shift: Literal["IMPROVING", "STABLE", "DETERIORATING"] = Field(
+        ...,
+        description="Direction of management tone comparing prepared remarks, Q&A, and prior expectations.",
+    )
+    signals: list[TranscriptSignal] = Field(
+        ...,
+        description="Evidence-backed communication signals identified in the transcript.",
+    )
+    unanswered_analyst_questions: list[str] = Field(
+        ...,
+        description="Specific analyst questions that management deflected, pivoted away from, or left unanswered.",
+    )
+
+
+class ThesisPillarVerdict(BaseModel):
+    """Adversarial pressure-test verdict for a single investment thesis pillar."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pillar_name: str = Field(..., description="Concise title of the investment thesis pillar.")
+    original_assumption: str = Field(
+        ...,
+        description="Core falsifiable assumption underlying this thesis pillar.",
+    )
+    status: Literal["INTACT", "WEAKENING", "BROKEN"] = Field(
+        ...,
+        description="Current evidentiary status of the pillar.",
+    )
+    supporting_evidence: list[str] = Field(
+        ...,
+        description="Primary-source evidence confirming or supporting the pillar.",
+    )
+    disconfirming_evidence: list[str] = Field(
+        ...,
+        description="Primary-source evidence contradicting or weakening the pillar.",
+    )
+    citations: list[str] = Field(
+        ...,
+        description="Exact citations to filing footnotes, tables, and transcript exchanges.",
+    )
+
+
+class InvestmentMemo(BaseModel):
+    """Final synthesized institutional research memo pressure-testing the investment thesis."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str = Field(..., description="Equity ticker symbol.")
+    executive_summary: str = Field(
+        ...,
+        description="Concise investment committee summary of findings and thesis durability.",
+    )
+    overall_thesis_status: Literal["INTACT", "NEEDS_REVIEW", "BROKEN"] = Field(
+        ...,
+        description="Aggregate verdict across all thesis pillars.",
+    )
+    pillar_verdicts: list[ThesisPillarVerdict] = Field(
+        ...,
+        description="Individual pressure-test verdicts for each thesis pillar.",
+    )
+    key_financial_takeaways: list[str] = Field(
+        ...,
+        description="Key takeaways from house-normalized financial and working-capital analysis.",
+    )
+    recommended_follow_up_questions: list[str] = Field(
+        ...,
+        description="Targeted diligence questions for management or follow-up primary research.",
+    )
+
+
+class ResearchState(TypedDict):
+    """Shared LangGraph state with isolated keys for parallel research branches."""
+
+    ticker: str
+    thesis_text: str
+    financials: NormalizedFinancials | None
+    transcript_analysis: TranscriptAnalysis | None
+    final_memo: InvestmentMemo | None
+    errors: Annotated[list[str], operator.add]

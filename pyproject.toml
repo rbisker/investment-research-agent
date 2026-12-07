@@ -1,0 +1,30 @@
+[project]
+name = "investment-research-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "rbisker", email = "31449097+rbisker@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core>=1.6.0",
+    "langchain-openai>=1.8.8",
+    "langgraph>=1.2.0",
+    "pydantic>=2.0",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "research_agent"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
