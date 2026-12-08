@@ -6,7 +6,7 @@ A multi-agent fundamental equity research pipeline built with **LangGraph**, **P
 
 ## Core Design Principles
 
-1. **Decoupled Institutional Methodology (`skills/*/SKILL.md`):** Domain rules—such as treating Stock-Based Compensation (SBC) as a real economic expense, gating restructuring add-backs to non-recurring events (fewer than 2 of the last 8 quarters), and grading thesis pillars—live in version-controlled Markdown + YAML frontmatter files rather than hardcoded prompt strings.
+1. **Decoupled Institutional Methodology (`skills/*/SKILL.md`):** Agents defined with "house" rules, such as treating Stock-Based Comp as a real economic expense, adding back frequent to "non-recurring" expenses, un-capitalizing certain types of software and other R&D, and grading thesis pillars.  Skills live in version-controlled Markdown + YAML frontmatter files rather than hardcoded prompt strings.
 2. **Strict Schema Enforcement (`Pydantic v2`):** All intermediate and final agent outputs (`NormalizedFinancials`, `TranscriptAnalysis`, `InvestmentMemo`) use strict `extra="forbid"` Pydantic models to prevent free-text drift across parallel LangGraph branches.
 3. **Deterministic Financial Arithmetic (`tools.py`):** Filing retrieval and EBIT/FCF bridge math run through deterministic `@tool` functions (`Decimal` arithmetic) so LLMs never perform mental math.
 
