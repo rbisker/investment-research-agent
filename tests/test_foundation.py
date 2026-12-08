@@ -49,6 +49,8 @@ def test_get_skill_prompt_returns_body_and_rejects_unknown() -> None:
     non_gaap_prompt = get_skill_prompt("non-gaap-adjustments")
     assert "Stock-Based Compensation" in non_gaap_prompt
     assert "2 of the past 8 quarters" in non_gaap_prompt
+    assert "ASC 350-40" in non_gaap_prompt
+    assert "ASC 985-20" in non_gaap_prompt
 
     earnings_prompt = get_skill_prompt("earnings-red-flags")
     assert "Prepared Remarks vs. Q&A" in earnings_prompt
