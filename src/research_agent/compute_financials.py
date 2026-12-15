@@ -29,6 +29,7 @@ _CAP_SOFTWARE_AMORT_PATTERN = re.compile(
 
 _CONTEXT_METRIC_KEYS: tuple[str, ...] = (
     "revenue_millions",
+    "revenue_ytd_millions",
     "revenue",
     "dso_days",
     "prior_dso_days",
@@ -36,10 +37,21 @@ _CONTEXT_METRIC_KEYS: tuple[str, ...] = (
     "ar_yoy_pct",
     "revenue_yoy_pct",
     "sbc_millions",
+    "sbc_ytd_millions",
     "ocf_millions",
     "capex_millions",
     "capitalized_software_millions",
 )
+
+
+def _is_ytd_cash_flow_basis(basis: Any) -> bool:
+    """Return True when ``cash_flow_period_basis`` indicates a multi-quarter YTD period."""
+    if not isinstance(basis, str):
+        return False
+    normalized = basis.strip().upper()
+    if not normalized or normalized in {"3M", "QUARTERLY", "STANDALONE"}:
+        return False
+    return "YTD" in normalized or normalized in {"6M", "9M", "12M"}
 
 
 def _to_decimal(value: float | str | Decimal, field_name: str = "value") -> Decimal:
@@ -365,8 +377,11 @@ def compute_derived_metrics(
     if "sbc_millions" not in metrics and found_sbc_item:
         metrics["sbc_millions"] = float(sbc_from_items)
 
+    cf_basis = metrics.get("cash_flow_period_basis")
+    is_ytd_cf = _is_ytd_cash_flow_basis(cf_basis)
+
     revenue_val = metrics.get("revenue_millions", metrics.get("revenue"))
-    if revenue_val is not None:
+    if revenue_val is not None and not isinstance(revenue_val, str):
         rev_dec = _to_decimal(revenue_val, "revenue_millions")
         if rev_dec > Decimal(0):
             hundred = Decimal(100)
@@ -376,14 +391,43 @@ def compute_derived_metrics(
             metrics["house_adjusted_ebit_margin_pct"] = _quantize_float(
                 (house_ebit_dec / rev_dec) * hundred, 2
             )
-            metrics["house_fcf_margin_pct"] = _quantize_float(
-                (house_fcf_dec / rev_dec) * hundred, 2
-            )
-            if "sbc_millions" in metrics:
+
+            if not is_ytd_cf:
+                metrics["house_fcf_margin_pct"] = _quantize_float(
+                    (house_fcf_dec / rev_dec) * hundred, 2
+                )
+
+            if found_sbc_item:
+                metrics["sbc_pct_of_revenue"] = _quantize_float(
+                    (sbc_from_items / rev_dec) * hundred, 2
+                )
+            elif "sbc_millions" in metrics and not isinstance(metrics["sbc_millions"], str) and not is_ytd_cf:
                 sbc_dec = _to_decimal(metrics["sbc_millions"], "sbc_millions")
                 metrics["sbc_pct_of_revenue"] = _quantize_float(
                     (sbc_dec / rev_dec) * hundred, 2
                 )
+
+    if is_ytd_cf:
+        ytd_rev_val = metrics.get("revenue_ytd_millions", metrics.get("ytd_revenue_millions"))
+        if ytd_rev_val is not None and not isinstance(ytd_rev_val, str):
+            ytd_rev_dec = _to_decimal(ytd_rev_val, "revenue_ytd_millions")
+            if ytd_rev_dec > Decimal(0):
+                hundred = Decimal(100)
+                metrics["house_fcf_margin_pct"] = _quantize_float(
+                    (house_fcf_dec / ytd_rev_dec) * hundred, 2
+                )
+                if not found_sbc_item and "sbc_millions" in metrics and not isinstance(metrics["sbc_millions"], str):
+                    sbc_dec = _to_decimal(metrics["sbc_millions"], "sbc_millions")
+                    metrics["sbc_pct_of_revenue"] = _quantize_float(
+                        (sbc_dec / ytd_rev_dec) * hundred, 2
+                    )
+            else:
+                metrics.pop("house_fcf_margin_pct", None)
+        else:
+            # Never divide YTD Free Cash Flow by 3-month quarterly revenue
+            metrics.pop("house_fcf_margin_pct", None)
+            if not found_sbc_item:
+                metrics.pop("sbc_pct_of_revenue", None)
 
     prior_dso = metrics.get("prior_dso_days", metrics.get("dso_prior_days"))
     if "dso_days" in metrics and prior_dso is not None:
@@ -577,14 +621,26 @@ def apply_financial_overrides(
         house_fcf = new_fcf
     elif any(
         k in override_dict
-        for k in ("ocf_millions", "capex_millions", "capitalized_software_millions", "sbc_millions")
+        for k in (
+            "ocf_millions",
+            "capex_millions",
+            "capitalized_software_millions",
+            "sbc_millions",
+            "sbc_ytd_millions",
+        )
     ):
         ocf_val = extra_metrics.get("ocf_millions")
         capex_val = extra_metrics.get("capex_millions", 0.0)
         cap_sw_val = extra_metrics.get("capitalized_software_millions", 0.0)
-        sbc_val = extra_metrics.get(
-            "sbc_millions",
-            sum((_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)), Decimal(0)),
+        is_ytd_cf = _is_ytd_cash_flow_basis(extra_metrics.get("cash_flow_period_basis"))
+        sbc_fallback = sum(
+            (_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)),
+            Decimal(0),
+        )
+        sbc_val = (
+            extra_metrics.get("sbc_ytd_millions", extra_metrics.get("sbc_millions", sbc_fallback))
+            if is_ytd_cf
+            else extra_metrics.get("sbc_millions", sbc_fallback)
         )
         if ocf_val is not None and not isinstance(ocf_val, str):
             recomputed_fcf = recompute_house_free_cash_flow(

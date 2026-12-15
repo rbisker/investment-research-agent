@@ -28,7 +28,7 @@ Built with **LangGraph**, **Pydantic v2**, and **NiceGUI**.
 
 - **Framework & Orchestration:** [LangGraph](https://github.com/langchain-ai/langgraph), [LangChain Core](https://github.com/langchain-ai/langchain)
 - **Data Validation & Schemas:** [Pydantic v2](https://docs.pydantic.dev/) (`extra="forbid"`)
-- **LLM Integration:** OpenAI / OpenRouter API (Google Gemini 2.5 Pro / frontier models)
+- **LLM Integration:** OpenAI / OpenRouter API (*Default: Google Gemini Hydrogen*)
 - **Financial Ingestion:** `edgartools` (SEC EDGAR), `pypdf`, `python-pptx`
 - **Frontend / UI:** [NiceGUI](https://nicegui.io/)
 - **Tooling & Environment:** Python 3.12+, `uv`, `pytest`, `ruff`

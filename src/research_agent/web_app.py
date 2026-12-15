@@ -94,17 +94,29 @@ def build_run_research_kwargs(
     thesis_value: str | None,
     uploaded_transcript: str | None,
 ) -> dict[str, str | None]:
-    """Build ``thesis_text`` and ``transcript_text`` arguments for ``run_research``.
+    """Build ``thesis_text``, ``transcript_text``, and ``transcript_provider`` kwargs.
 
-    In Sample Company mode, ignores any stale thesis text or uploaded transcript
-    retained from an earlier Live SEC EDGAR selection so built-in sample data
-    is always used.
+    - In Sample Company mode, ignores any stale thesis text or uploaded
+      transcript retained from an earlier Live SEC EDGAR selection so built-in
+      sample data is always used.
+    - In Live SEC EDGAR mode, defaults ``transcript_provider`` to
+      ``TRANSCRIPT_PROVIDER`` or ``'alpha_vantage'`` so the app attempts to
+      retrieve the latest earnings transcript automatically when none is
+      uploaded.
     """
     if is_sample_mode(source_mode):
-        return {"thesis_text": None, "transcript_text": None}
+        return {
+            "thesis_text": None,
+            "transcript_text": None,
+            "transcript_provider": None,
+        }
+    configured_provider = (
+        os.getenv("TRANSCRIPT_PROVIDER") or "alpha_vantage"
+    ).strip() or "alpha_vantage"
     return {
         "thesis_text": (thesis_value or "").strip() or None,
         "transcript_text": uploaded_transcript,
+        "transcript_provider": configured_provider,
     }
 
 
@@ -150,6 +162,16 @@ def _render_memo_tab(container: ui.column, memo: InvestmentMemo | None) -> None:
                     memo.overall_thesis_status,
                     color=_status_badge_color(memo.overall_thesis_status),
                 ).classes("text-sm px-3 py-1")
+            if memo.transcript_metadata is not None:
+                tm = memo.transcript_metadata
+                parts = [f"Source: {tm.source}"]
+                if tm.quarter:
+                    parts.append(f"Quarter: {tm.quarter}")
+                if tm.transcript_date:
+                    parts.append(f"Date: {tm.transcript_date}")
+                ui.label("Transcript Evaluated — " + " | ".join(parts)).classes(
+                    "text-xs text-grey-7 mt-1"
+                )
             ui.markdown(memo.executive_summary).classes("mt-2")
 
         with ui.card().classes("w-full"):
@@ -308,6 +330,19 @@ def _render_audit_tab(
                 )
 
         with ui.card().classes("w-full"):
+            ui.label("Earnings Transcript Provenance").classes("text-subtitle1 font-bold")
+            transcript_meta = state.get("transcript_metadata")
+            if transcript_meta is not None:
+                ui.markdown(
+                    f"- **Source:** `{transcript_meta.source}`\n"
+                    f"- **Quarter:** `{transcript_meta.quarter or 'N/A'}`\n"
+                    f"- **Call Date:** `{transcript_meta.transcript_date or 'N/A'}`\n"
+                    f"- **Reference:** `{transcript_meta.reference or 'N/A'}`"
+                )
+            else:
+                ui.label("No earnings transcript evaluated.").classes("text-grey")
+
+        with ui.card().classes("w-full"):
             with ui.row().classes("w-full items-center justify-between"):
                 ui.label("Execution Audit Trail").classes("text-subtitle1 font-bold")
                 ui.button(
@@ -372,8 +407,15 @@ def research_page(client: Client) -> None:
 
             ui.separator()
             ui.label("Optional Transcript (.md / .txt)").classes("text-sm font-semibold")
+            ui.label(
+                "If no transcript is uploaded, the app will attempt to automatically "
+                "retrieve the most recent transcript via Alpha Vantage."
+            ).classes("text-xs text-grey-7")
 
-            upload_status_label = ui.label("No transcript uploaded").classes("text-xs text-grey")
+            default_upload_status = (
+                "No transcript uploaded — will attempt Alpha Vantage retrieval if configured"
+            )
+            upload_status_label = ui.label(default_upload_status).classes("text-xs text-grey")
 
             async def _handle_upload(e: UploadEventArguments) -> None:
                 try:
@@ -406,7 +448,7 @@ def research_page(client: Client) -> None:
                 session_upload["filename"] = None
                 session_upload["text"] = None
                 upload_widget.reset()
-                upload_status_label.set_text("No transcript uploaded")
+                upload_status_label.set_text(default_upload_status)
 
             ui.button("Clear Transcript", icon="clear", on_click=_clear_upload).props(
                 "outline size=sm"
@@ -424,7 +466,7 @@ def research_page(client: Client) -> None:
         ui.separator()
 
         with ui.row().classes("w-full items-center gap-2"):
-            run_button = ui.button("Run Research", icon="play_arrow").classes("flex-1")
+            run_button = ui.button("Analyze Most Recent Quarter", icon="play_arrow").classes("flex-1")
             spinner = ui.spinner("dots", size="md")
             spinner.set_visibility(False)
 
@@ -493,13 +535,20 @@ def research_page(client: Client) -> None:
             session_upload["text"],
         )
 
+        extra_transcript_kwargs: dict[str, Any] = {}
+        if not is_sample_mode(str(source_mode.value)) and session_upload["text"] is not None:
+            extra_transcript_kwargs["transcript_source"] = "uploaded"
+            extra_transcript_kwargs["transcript_reference"] = session_upload["filename"]
+
         try:
             result_state = await run.io_bound(
                 run_research,
                 ticker,
                 thesis_text=run_kwargs["thesis_text"],
                 transcript_text=run_kwargs["transcript_text"],
+                transcript_provider=run_kwargs["transcript_provider"],
                 on_progress=_on_progress,
+                **extra_transcript_kwargs,
             )
             if not client.is_deleted and client.id in Client.instances:
                 serialized_json = serialize_research_state(result_state)

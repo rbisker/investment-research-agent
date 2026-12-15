@@ -109,7 +109,8 @@ class NormalizedFinancials(BaseModel):
         default_factory=dict,
         description=(
             "Additional filing-specific numeric KPIs and period metadata such as DSO, RPO, "
-            "deferred revenue, revenue_millions, cash_flow_period_basis ('3M', '6M_YTD', "
+            "deferred revenue, revenue_millions (3M quarterly), revenue_ytd_millions (6M/9M "
+            "YTD when cash flows are YTD), cash_flow_period_basis ('3M', '6M_YTD', "
             "'9M_YTD'), and signed GAAP Cash Flow Statement inputs (ocf_millions, "
             "capex_millions negative for outflows, capitalized_software_millions negative for "
             "outflows, sbc_millions positive for OCF add-back or negative for forfeiture reversals)."
@@ -140,12 +141,46 @@ class TranscriptSignal(BaseModel):
     )
 
 
+class TranscriptAuditRecord(BaseModel):
+    """Provenance record for the earnings call transcript evaluated during research."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str = Field(
+        ...,
+        description=(
+            "Transcript origin/provider (e.g., 'fixture', 'local_file', "
+            "'uploaded', 'inline', 'alpha_vantage')."
+        ),
+    )
+    quarter: str | None = Field(
+        default=None,
+        description="Fiscal quarter of the earnings call (e.g., '2026Q4', 'Q3 2026'), if known.",
+    )
+    transcript_date: str | None = Field(
+        default=None,
+        description="Date of the earnings call in ISO YYYY-MM-DD format, if known.",
+    )
+    reference: str | None = Field(
+        default=None,
+        description="File path, uploaded filename, or provider identifier for the transcript.",
+    )
+
+
 class TranscriptAnalysis(BaseModel):
     """Structured analysis of management tone and Q&A credibility in an earnings call."""
 
     model_config = ConfigDict(extra="forbid")
 
     ticker: str = Field(..., description="Equity ticker symbol.")
+    transcript_quarter: str | None = Field(
+        default=None,
+        description="Fiscal quarter of the analyzed earnings call, if known.",
+    )
+    transcript_date: str | None = Field(
+        default=None,
+        description="Date of the analyzed earnings call (ISO YYYY-MM-DD), if known.",
+    )
     overall_tone_shift: Literal["IMPROVING", "STABLE", "DETERIORATING"] = Field(
         ...,
         description="Direction of management tone comparing prepared remarks, Q&A, and prior expectations.",
@@ -257,6 +292,13 @@ class InvestmentMemo(BaseModel):
         default_factory=list,
         description="Structured SEC EDGAR provenance records for all filings consumed in this memo.",
     )
+    transcript_metadata: TranscriptAuditRecord | None = Field(
+        default=None,
+        description=(
+            "Structured provenance record (source, fiscal quarter, and/or call date) "
+            "for the evaluated earnings call transcript, if one was analyzed."
+        ),
+    )
 
     @model_validator(mode="after")
     def _enforce_overall_thesis_rollup(self) -> InvestmentMemo:
@@ -278,5 +320,6 @@ class ResearchState(TypedDict):
     transcript_analysis: TranscriptAnalysis | None
     final_memo: InvestmentMemo | None
     source_filings: NotRequired[list[FilingAuditRecord]]
+    transcript_metadata: NotRequired[TranscriptAuditRecord | None]
     audit_trail: NotRequired[Annotated[list[str], operator.add]]
     errors: Annotated[list[str], operator.add]

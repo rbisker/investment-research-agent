@@ -807,6 +807,10 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
     assert final_state["financials"].extra_metrics["dso_delta_days"] == -0.6
     assert final_state["final_memo"] is not None
     assert final_state["final_memo"].source_filings == []
+    assert final_state["final_memo"].transcript_metadata is not None
+    assert final_state["final_memo"].transcript_metadata.quarter == "Q3 2026"
+    assert final_state["final_memo"].transcript_metadata.transcript_date == "2026-10-28"
+    assert any("2026-10-28" in entry for entry in final_state["audit_trail"])
     statuses = [v.status for v in final_state["final_memo"].pillar_verdicts]
     assert statuses == ["INTACT", "AT-RISK", "BROKEN"]
     assert final_state["final_memo"].overall_thesis_status == "BROKEN"
@@ -860,3 +864,128 @@ def test_quarterly_takeaway_mode_when_thesis_text_empty(
     assert final_state["final_memo"].executive_summary
     assert len(final_state["final_memo"].key_financial_takeaways) == 5
     assert "QUARTERLY TAKEAWAY MODE" in mock_llm.memo_inputs[0]
+
+
+def test_oversized_transcript_condensing_and_token_limit_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Condenser keeps header + Q&A tail within budget on 60k-char Alpha Vantage-style transcripts
+    header = "# AAPL - 2026Q4 Earnings Call Transcript"
+    prep_turns = "\n\n".join(f"**CEO:** Prepared remark paragraph {i} " + ("word " * 40) for i in range(120))
+    qa_turns = "\n\n".join(f"**Analyst:** Q&A exchange {i} " + ("detail " * 40) for i in range(120))
+    long_transcript = f"{header}\n\n{prep_turns}\n\n{qa_turns}"
+    assert len(long_transcript) > 55_000
+
+    condensed = graph._prepare_transcript_for_analysis(long_transcript, max_chars=36_000)
+    assert len(condensed) <= 36_000
+    assert header in condensed
+    assert "Q&A exchange 119" in condensed
+
+    # 2. transcript_analysis_node retries cleanly on token/length limit errors
+    monkeypatch.setattr(
+        graph,
+        "load_live_edgar_packet",
+        lambda ticker, **_kw: {"filing_text": f"Live packet for {ticker}", "source_filings": []},
+    )
+
+    sample_fin = _sample_financials()
+    sample_ta = _sample_transcript_analysis()
+    sample_memo = _sample_memo()
+
+    class _TokenLimitRetryLLM:
+        def __init__(self) -> None:
+            self.transcript_attempts: list[int] = []
+
+        def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+            parent = self
+
+            class _Runner:
+                def invoke(self, messages: list[Any]) -> BaseModel:
+                    if schema is NormalizedFinancials:
+                        return sample_fin
+                    if schema is TranscriptAnalysis:
+                        prompt_len = sum(len(str(m.content)) for m in messages)
+                        parent.transcript_attempts.append(prompt_len)
+                        if len(parent.transcript_attempts) == 1:
+                            raise RuntimeError(
+                                "Could not parse response content as the length limit was reached"
+                            )
+                        return sample_ta
+                    if schema is InvestmentMemo:
+                        return sample_memo
+                    raise AssertionError(f"Unexpected schema {schema}")
+
+            return _Runner()
+
+    mock_llm = _TokenLimitRetryLLM()
+    state = run_research(
+        "AAPL",
+        thesis_text="",
+        transcript_text=long_transcript,
+        llm=mock_llm,
+    )
+
+    assert state["errors"] == []
+    assert len(mock_llm.transcript_attempts) == 2
+    assert mock_llm.transcript_attempts[1] < mock_llm.transcript_attempts[0]
+    assert state["transcript_analysis"] is not None
+    assert state["final_memo"] is not None
+    assert state["final_memo"].transcript_metadata is not None
+    assert state["final_memo"].transcript_metadata.quarter == "2026Q4"
+
+
+def test_ytd_vs_3m_margin_calculations() -> None:
+    """YTD cash flow margins never divide YTD FCF by 3M quarterly revenue."""
+    financials = NormalizedFinancials(
+        ticker="AAPL",
+        period="Q3 2026",
+        gaap_operating_income=35695.0,
+        house_adjusted_ebit=35695.0,
+        house_free_cash_flow=99674.0,
+        adjustments=[
+            AdjustmentLineItem(
+                item_name="Stock-based compensation (3M Q3)",
+                amount_millions=3401.0,
+                treatment="DEDUCTED_AS_REAL_COST",
+                rationale="Real economic compensation expense already expensed in GAAP EBIT.",
+                filing_citation="10-Q Note 8",
+            ),
+        ],
+        accounting_red_flags=[],
+        extra_metrics={
+            "revenue_millions": 109417.0,
+            "cash_flow_period_basis": "9M_YTD",
+            "sbc_millions": 10523.0,
+            "house_fcf_margin_pct": 91.1,
+        },
+    )
+
+    metrics_without_ytd_rev = compute_derived_metrics(financials)
+    assert metrics_without_ytd_rev["gaap_operating_margin_pct"] == 32.62
+    assert metrics_without_ytd_rev["house_adjusted_ebit_margin_pct"] == 32.62
+    assert metrics_without_ytd_rev["sbc_pct_of_revenue"] == 3.11
+    assert "house_fcf_margin_pct" not in metrics_without_ytd_rev
+
+    metrics_with_ytd_rev = compute_derived_metrics(
+        financials,
+        context_metrics={"revenue_ytd_millions": 353810.0},
+    )
+    assert metrics_with_ytd_rev["gaap_operating_margin_pct"] == 32.62
+    assert metrics_with_ytd_rev["house_adjusted_ebit_margin_pct"] == 32.62
+    assert metrics_with_ytd_rev["sbc_pct_of_revenue"] == 3.11
+    assert metrics_with_ytd_rev["house_fcf_margin_pct"] == 28.17
+
+    updated, _ = apply_financial_overrides(
+        financials,
+        overrides={
+            "cash_flow_period_basis": "9M_YTD",
+            "ocf_millions": 116996.0,
+            "capex_millions": -6799.0,
+            "sbc_ytd_millions": 10523.0,
+            "revenue_ytd_millions": 353810.0,
+        },
+    )
+    assert updated.house_free_cash_flow == 99674.0
+    assert updated.extra_metrics["house_fcf_margin_pct"] == 28.17
+    assert updated.extra_metrics["sbc_pct_of_revenue"] == 3.11
+

@@ -13,6 +13,7 @@ from research_agent.schemas import (
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
+    TranscriptAuditRecord,
 )
 from research_agent.web_app import (
     LIVE_MODE_LABEL,
@@ -80,24 +81,43 @@ def test_resolve_target_ticker_normalizes_sample_and_live_inputs() -> None:
         resolve_target_ticker(LIVE_MODE_LABEL, "ACME", "PANW/BAD!")
 
 
-def test_build_run_research_kwargs_ignores_stale_live_inputs_in_sample_mode() -> None:
+def test_build_run_research_kwargs_ignores_stale_live_inputs_in_sample_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TRANSCRIPT_PROVIDER", raising=False)
+
     assert build_run_research_kwargs(
         SAMPLE_MODE_LABEL,
         thesis_value="Stale live thesis text",
         uploaded_transcript="Stale PANW transcript",
-    ) == {"thesis_text": None, "transcript_text": None}
+    ) == {"thesis_text": None, "transcript_text": None, "transcript_provider": None}
 
     assert build_run_research_kwargs(
         LIVE_MODE_LABEL,
         thesis_value="  Long PANW thesis  ",
         uploaded_transcript="PANW Q1 transcript",
-    ) == {"thesis_text": "Long PANW thesis", "transcript_text": "PANW Q1 transcript"}
+    ) == {
+        "thesis_text": "Long PANW thesis",
+        "transcript_text": "PANW Q1 transcript",
+        "transcript_provider": "alpha_vantage",
+    }
 
     assert build_run_research_kwargs(
         LIVE_MODE_LABEL,
         thesis_value="   ",
         uploaded_transcript=None,
-    ) == {"thesis_text": None, "transcript_text": None}
+    ) == {
+        "thesis_text": None,
+        "transcript_text": None,
+        "transcript_provider": "alpha_vantage",
+    }
+
+    monkeypatch.setenv("TRANSCRIPT_PROVIDER", "local")
+    assert build_run_research_kwargs(
+        LIVE_MODE_LABEL,
+        thesis_value=None,
+        uploaded_transcript=None,
+    )["transcript_provider"] == "local"
 
 
 def test_serialize_research_state_handles_pydantic_models() -> None:
@@ -131,8 +151,20 @@ def test_serialize_research_state_handles_pydantic_models() -> None:
                     description="Primary quarterly report",
                 )
             ],
+            transcript_metadata=TranscriptAuditRecord(
+                source="alpha_vantage",
+                quarter="2026Q4",
+                transcript_date="2026-11-18",
+                reference="alpha_vantage:PANW",
+            ),
         ),
         "source_filings": [],
+        "transcript_metadata": TranscriptAuditRecord(
+            source="alpha_vantage",
+            quarter="2026Q4",
+            transcript_date="2026-11-18",
+            reference="alpha_vantage:PANW",
+        ),
         "audit_trail": ["Ingested SEC 10-Q"],
         "errors": [],
     }
@@ -140,6 +172,8 @@ def test_serialize_research_state_handles_pydantic_models() -> None:
     assert payload["ticker"] == "PANW"
     assert payload["final_memo"]["overall_thesis_status"] == "UNSPECIFIED"
     assert payload["final_memo"]["source_filings"][0]["accession_number"] == "0001327567-26-000045"
+    assert payload["final_memo"]["transcript_metadata"]["quarter"] == "2026Q4"
+    assert payload["final_memo"]["transcript_metadata"]["transcript_date"] == "2026-11-18"
 
 
 def test_render_yaml_matches_free_tier_blueprint() -> None:

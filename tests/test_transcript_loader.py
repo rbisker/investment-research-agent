@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
+from research_agent import graph
+from research_agent.graph import run_research
+from research_agent.schemas import (
+    InvestmentMemo,
+    NormalizedFinancials,
+    TranscriptAnalysis,
+    TranscriptSignal,
+)
 from research_agent.transcript_loader import (
+    AlphaVantageTranscriptProvider,
     LocalTranscriptProvider,
     WebScraperTranscriptProvider,
+    extract_transcript_period_and_date,
     get_transcript_provider,
     load_transcript,
+    load_transcript_with_metadata,
 )
 
 
@@ -76,3 +90,210 @@ def test_web_scraper_provider_stub_raises_not_implemented(
 
     with pytest.raises(NotImplementedError, match="WebScraperTranscriptProvider not configured yet"):
         load_transcript("MSFT", transcripts_dir=tmp_path)
+
+
+def test_alpha_vantage_provider_extracts_turns_and_ignores_sentiment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+    first_probe = True
+
+    def _fake_get(url: str, *, params: dict[str, str], timeout: float) -> Any:
+        nonlocal first_probe
+        calls.append({"url": url, "params": params, "timeout": timeout})
+        if first_probe:
+            first_probe = False
+            return SimpleNamespace(
+                status_code=200,
+                text="{}",
+                json=lambda: {"symbol": "IBM", "quarter": params["quarter"], "transcript": []},
+            )
+        return SimpleNamespace(
+            status_code=200,
+            text="{}",
+            json=lambda: {
+                "symbol": "IBM",
+                "quarter": params["quarter"],
+                "transcript": [
+                    {
+                        "speaker": "Arvind Krishna",
+                        "title": "Chairman and CEO",
+                        "sentiment": 0.88,
+                        "sentiment_label": "Bullish",
+                        "content": "Hybrid cloud and AI demand accelerated.",
+                    },
+                    {
+                        "speaker": "Toni Sacconaghi",
+                        "title": "",
+                        "sentiment": -0.25,
+                        "content": "Can you discuss FCF seasonality?",
+                    },
+                ],
+            },
+        )
+
+    monkeypatch.setattr("research_agent.transcript_loader.httpx.get", _fake_get)
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "test-av-key")
+
+    provider = get_transcript_provider("alpha_vantage", transcripts_dir=tmp_path)
+    assert isinstance(provider, AlphaVantageTranscriptProvider)
+
+    # Probes recent quarters when period is None
+    transcript = load_transcript("ibm", transcripts_dir=tmp_path, provider="alpha_vantage")
+    assert len(calls) == 2
+    assert calls[0]["params"]["function"] == "EARNINGS_CALL_TRANSCRIPT"
+    assert calls[0]["params"]["symbol"] == "IBM"
+    assert calls[0]["params"]["apikey"] == "test-av-key"
+
+    assert "**Arvind Krishna (Chairman and CEO):**" in transcript
+    assert "Hybrid cloud and AI demand accelerated." in transcript
+    assert "**Toni Sacconaghi:**" in transcript
+    assert "Can you discuss FCF seasonality?" in transcript
+    assert "sentiment" not in transcript.lower()
+    assert "0.88" not in transcript
+    assert "Bullish" not in transcript
+
+    # Explicit period normalization ("Q3 2026" -> "2026Q3")
+    calls.clear()
+    explicit = provider.fetch_transcript("IBM", period="Q3 2026")
+    assert explicit is not None
+    assert calls[0]["params"]["quarter"] == "2026Q3"
+
+    # Missing key degrades cleanly to ""
+    monkeypatch.delenv("ALPHAVANTAGE_API_KEY", raising=False)
+    assert load_transcript("IBM", transcripts_dir=tmp_path, provider="alpha_vantage") == ""
+
+
+def test_alpha_vantage_pipeline_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "research_agent.transcript_loader.DEFAULT_TRANSCRIPTS_DIR",
+        tmp_path,
+    )
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "test-av-key")
+
+    def _fake_get(url: str, *, params: dict[str, str], timeout: float) -> Any:
+        return SimpleNamespace(
+            status_code=200,
+            text="{}",
+            json=lambda: {
+                "symbol": "IBM",
+                "quarter": params["quarter"],
+                "transcript": [
+                    {
+                        "speaker": "James Kavanaugh",
+                        "title": "SVP and CFO",
+                        "sentiment": 0.42,
+                        "content": "Software ARR grew 11% with strong free cash flow.",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr("research_agent.transcript_loader.httpx.get", _fake_get)
+    monkeypatch.setattr(
+        graph,
+        "load_live_edgar_packet",
+        lambda ticker, **_kw: {"filing_text": f"Live EDGAR packet for {ticker}", "source_filings": []},
+    )
+
+    financials = NormalizedFinancials(
+        ticker="IBM",
+        period="Q3 2026",
+        gaap_operating_income=200.0,
+        house_adjusted_ebit=200.0,
+        house_free_cash_flow=250.0,
+        adjustments=[],
+        accounting_red_flags=[],
+        extra_metrics={"revenue_millions": 1500.0},
+    )
+    transcript_analysis = TranscriptAnalysis(
+        ticker="IBM",
+        overall_tone_shift="STABLE",
+        signals=[
+            TranscriptSignal(
+                topic="Software ARR",
+                signal_type="BULLISH_CONFIRMATION",
+                quote="Software ARR grew 11% with strong free cash flow.",
+                speaker="James Kavanaugh (SVP and CFO)",
+                analytical_implication="Confirms software growth durability.",
+            )
+        ],
+        unanswered_analyst_questions=[],
+    )
+    memo = InvestmentMemo(
+        ticker="IBM",
+        executive_summary="Solid Q3 performance supported by Alpha Vantage transcript.",
+        overall_thesis_status="UNSPECIFIED",
+        pillar_verdicts=[],
+        key_financial_takeaways=["House FCF was $250.0M."],
+        recommended_follow_up_questions=["Break out organic Red Hat bookings growth."],
+    )
+
+    class _PipelineMockLLM:
+        def __init__(self) -> None:
+            self.transcript_prompts: list[str] = []
+            self.memo_prompts: list[str] = []
+
+        def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+            parent = self
+
+            class _Runner:
+                def invoke(self, messages: list[Any]) -> BaseModel:
+                    joined = "\n".join(str(m.content) for m in messages)
+                    if schema is NormalizedFinancials:
+                        return financials
+                    if schema is TranscriptAnalysis:
+                        parent.transcript_prompts.append(joined)
+                        return transcript_analysis
+                    if schema is InvestmentMemo:
+                        parent.memo_prompts.append(joined)
+                        return memo
+                    raise AssertionError(f"Unexpected schema {schema}")
+
+            return _Runner()
+
+    mock_llm = _PipelineMockLLM()
+    final_state = run_research(
+        "IBM",
+        transcript_provider="alpha_vantage",
+        llm=mock_llm,
+    )
+
+    assert final_state["errors"] == []
+    assert final_state["transcript_analysis"] is not None
+    assert final_state["transcript_metadata"] is not None
+    assert final_state["transcript_metadata"].source == "alpha_vantage"
+    assert final_state["transcript_metadata"].quarter is not None
+    assert final_state["transcript_analysis"].transcript_quarter == final_state["transcript_metadata"].quarter
+    assert final_state["final_memo"] is not None
+    assert final_state["final_memo"].transcript_metadata == final_state["transcript_metadata"]
+    assert any("Evaluated earnings transcript" in entry for entry in final_state["audit_trail"])
+    assert "Earnings Transcript Provenance" in mock_llm.memo_prompts[0]
+    assert len(mock_llm.transcript_prompts) == 1
+    assert "James Kavanaugh (SVP and CFO)" in mock_llm.transcript_prompts[0]
+    assert "Software ARR grew 11% with strong free cash flow." in mock_llm.transcript_prompts[0]
+    assert "0.42" not in mock_llm.transcript_prompts[0]
+
+
+def test_extract_transcript_period_and_date_and_fixture_metadata() -> None:
+    assert extract_transcript_period_and_date(
+        "# Acme\n## Q3 2026 Earnings Call Transcript — October 29, 2026"
+    ) == ("Q3 2026", "2026-10-29")
+
+    assert extract_transcript_period_and_date(
+        "# Palo Alto Networks, Inc. (PANW) Q1 2027 Earnings Call Transcript\n> Q1: 2026-11-18"
+    ) == ("Q1 2027", "2026-11-18")
+
+    assert extract_transcript_period_and_date(
+        "# AAPL - 2026Q4 Earnings Call Transcript"
+    ) == ("2026Q4", None)
+
+    acme_text, acme_meta = load_transcript_with_metadata("ACME")
+    assert "Elena Vance" in acme_text
+    assert acme_meta is not None
+    assert acme_meta.source == "fixture"
+    assert acme_meta.quarter == "Q3 2026"
+    assert acme_meta.transcript_date == "2026-10-29"
+    assert acme_meta.reference == "acme_corp/earnings_transcript.md"

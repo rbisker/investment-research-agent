@@ -142,7 +142,10 @@ def test_run_research_progress_callback_monotonic_and_state_identical() -> None:
     assert all(isinstance(pct, int) and isinstance(msg, str) and msg for pct, msg in events)
     assert all(earlier < later for earlier, later in itertools.pairwise(percentages))
 
-    assert streamed_state == baseline_state
+    assert sorted(streamed_state["audit_trail"]) == sorted(baseline_state["audit_trail"])
+    assert {k: v for k, v in streamed_state.items() if k != "audit_trail"} == {
+        k: v for k, v in baseline_state.items() if k != "audit_trail"
+    }
 
 
 def test_run_research_show_progress_stdout_and_skipped_transcript(

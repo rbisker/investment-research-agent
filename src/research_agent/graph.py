@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -23,6 +24,7 @@ from research_agent.schemas import (
     NormalizedFinancials,
     ResearchState,
     TranscriptAnalysis,
+    TranscriptAuditRecord,
     derive_overall_thesis_status,
 )
 from research_agent.skill_loader import get_skill_prompt
@@ -31,10 +33,34 @@ from research_agent.tools import (
     fetch_investment_thesis,
     has_local_fixture,
 )
-from research_agent.transcript_loader import load_transcript, read_transcript_file
+from research_agent.transcript_loader import (
+    TranscriptProvider,
+    extract_transcript_period_and_date,
+    load_transcript_with_metadata,
+    read_transcript_file,
+)
 
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
+DEFAULT_MAX_TRANSCRIPT_CHARS = 36_000
+DEFAULT_COMPACT_TRANSCRIPT_CHARS = 18_000
+
+logger = logging.getLogger(__name__)
+
+_QA_HEADING_RE = re.compile(
+    r"(?im)^(?:#+\s*)?(?:question[- ]and[- ]answer|questions\s+and\s+answers|q\s*&\s*a)\b"
+)
+
+_TOKEN_LIMIT_MARKERS: tuple[str, ...] = (
+    "length limit",
+    "token limit",
+    "maximum context length",
+    "context_length_exceeded",
+    "max_tokens",
+    "too many tokens",
+    "finish_reason='length'",
+    'finish_reason="length"',
+)
 
 NODE_PROGRESS: dict[str, tuple[int, str]] = {
     "financial_analysis_node": (50, "Completed SEC filing & non-GAAP financial analysis"),
@@ -80,6 +106,9 @@ def _get_llm(
     kwargs: dict[str, Any] = {
         "model": resolved_model,
         "temperature": temperature,
+        "timeout": float(os.getenv("LLM_TIMEOUT_SECONDS", "90")),
+        "max_retries": int(os.getenv("LLM_MAX_RETRIES", "1")),
+        "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "8192")),
     }
     if api_key:
         kwargs["api_key"] = api_key
@@ -87,6 +116,55 @@ def _get_llm(
         kwargs["base_url"] = base_url
 
     return ChatOpenAI(**kwargs)
+
+
+def _is_token_limit_error(exc: Exception) -> bool:
+    """Return True if an LLM failure was caused by input/output token limits."""
+    exc_name = type(exc).__name__.lower()
+    if "length" in exc_name and ("finish" in exc_name or "token" in exc_name):
+        return True
+    message = str(exc).lower()
+    return any(marker in message for marker in _TOKEN_LIMIT_MARKERS)
+
+
+def _prepare_transcript_for_analysis(
+    transcript_text: str,
+    max_chars: int = DEFAULT_MAX_TRANSCRIPT_CHARS,
+) -> str:
+    """Condense oversized transcripts while preserving header, prepared highlights, and Q&A."""
+    if len(transcript_text) <= max_chars:
+        return transcript_text
+
+    lines = transcript_text.splitlines()
+    header = "\n".join(lines[:3]).strip()
+    body = "\n".join(lines[3:]).strip() if len(lines) > 3 else ""
+    marker = "\n\n[... condensed for context budget; Q&A preserved ...]\n\n"
+    budget = max(1000, max_chars - len(header) - len(marker) - 4)
+
+    qa_match = _QA_HEADING_RE.search(body)
+    if qa_match:
+        prepared = body[: qa_match.start()].strip()
+        qa = body[qa_match.start() :].strip()
+        qa_budget = int(budget * 0.65)
+        if len(qa) <= qa_budget:
+            qa_slice = qa
+            prep_budget = budget - len(qa_slice)
+        else:
+            prep_budget = budget - qa_budget
+            qa_slice = qa[:qa_budget].rsplit("\n", 1)[0].strip() or qa[:qa_budget]
+        prep_slice = (
+            prepared
+            if len(prepared) <= prep_budget
+            else (prepared[:prep_budget].rsplit("\n", 1)[0].strip() or prepared[:prep_budget])
+        )
+        return f"{header}\n\n{prep_slice}{marker}{qa_slice}".strip()
+
+    prep_budget = int(budget * 0.35)
+    tail_budget = budget - prep_budget
+    prep_slice = body[:prep_budget].rsplit("\n", 1)[0].strip() or body[:prep_budget]
+    tail_raw = body[-tail_budget:]
+    tail_slice = tail_raw.split("\n", 1)[1].strip() if "\n" in tail_raw else tail_raw
+    return f"{header}\n\n{prep_slice}{marker}{tail_slice}".strip()
 
 
 def _is_schema_rejection_error(exc: Exception) -> bool:
@@ -210,7 +288,9 @@ def _make_financial_analysis_node(llm: Any | None = None):
                     "non-GAAP claims across all available sources (SEC 10-Q/10-K filings, "
                     "earnings press releases, and IR presentations when present). "
                     "Include key quantitative metrics in `extra_metrics` such as "
-                    "`revenue_millions`, `dso_days`, `prior_dso_days`, `ar_yoy_pct`, "
+                    "`revenue_millions` (3M quarterly), `revenue_ytd_millions` (matching "
+                    "6M/9M YTD revenue when cash flows are YTD), `cash_flow_period_basis` "
+                    "('3M', '6M_YTD', or '9M_YTD'), `dso_days`, `prior_dso_days`, `ar_yoy_pct`, "
                     "`revenue_yoy_pct`, `rpo_yoy_pct`, `ocf_millions`, `capex_millions` "
                     "(negative for outflows), `capitalized_software_millions` (negative for "
                     "outflows), and `sbc_millions` (positive for OCF add-back, negative for "
@@ -249,35 +329,122 @@ def _make_transcript_analysis_node(llm: Any | None = None):
         ticker = state["ticker"].strip().upper()
         try:
             raw_transcript = state.get("transcript_text")
+            raw_meta = state.get("transcript_metadata")
+            transcript_metadata = (
+                TranscriptAuditRecord.model_validate(raw_meta)
+                if raw_meta is not None
+                else None
+            )
+
             if raw_transcript is None:
-                transcript_text = load_transcript(ticker)
+                transcript_text, transcript_metadata = load_transcript_with_metadata(ticker)
             else:
                 transcript_text = raw_transcript.strip()
+                if transcript_text and transcript_metadata is None:
+                    quarter, transcript_date = extract_transcript_period_and_date(transcript_text)
+                    transcript_metadata = TranscriptAuditRecord(
+                        source="inline",
+                        quarter=quarter,
+                        transcript_date=transcript_date,
+                    )
 
             if not transcript_text:
-                return {"transcript_analysis": None}
+                return {"transcript_analysis": None, "transcript_metadata": None}
 
             skill_prompt = get_skill_prompt("earnings-red-flags")
 
-            system_msg = SystemMessage(
-                content=(
-                    f"{skill_prompt}\n\n"
-                    "You are executing the Earnings Transcript Red-Flag step of an "
-                    "institutional equity research workflow. Extract verbatim quotes, "
-                    "speaker attributions, hedging/evasive Q&A signals, and unanswered "
-                    "analyst questions."
+            meta_note = ""
+            if transcript_metadata is not None:
+                meta_note = (
+                    f" Transcript provenance: source={transcript_metadata.source}, "
+                    f"quarter={transcript_metadata.quarter or 'Unknown'}, "
+                    f"date={transcript_metadata.transcript_date or 'Unknown'}."
                 )
-            )
-            human_msg = HumanMessage(
-                content=(
-                    f"Analyze the earnings call transcript below for ticker '{ticker}' and "
-                    "produce the structured TranscriptAnalysis output.\n\n"
-                    f"{transcript_text}"
-                )
-            )
+
             client = _resolve_llm(llm)
-            analysis = _invoke_structured(client, TranscriptAnalysis, [system_msg, human_msg])
-            return {"transcript_analysis": analysis}
+            budgeted_transcript = _prepare_transcript_for_analysis(
+                transcript_text, max_chars=DEFAULT_MAX_TRANSCRIPT_CHARS
+            )
+
+            def _build_messages(text_chunk: str, *, strict_concise: bool) -> list[Any]:
+                concise_rule = (
+                    "CRITICAL: Keep output ultra-concise (at most 5 TranscriptSignal items, "
+                    "brief 1-sentence quotes <= 30 words each) so the JSON stays within "
+                    "output token limits."
+                    if strict_concise
+                    else (
+                        "Keep output concise to avoid token limits: return the 5-10 most "
+                        "material TranscriptSignal items with focused verbatim quotes "
+                        "(1-2 sentences, <= 50 words each) and crisp 1-2 sentence implications."
+                    )
+                )
+                system_msg = SystemMessage(
+                    content=(
+                        f"{skill_prompt}\n\n"
+                        "You are executing the Earnings Transcript Red-Flag step of an "
+                        "institutional equity research workflow. Extract verbatim quotes, "
+                        "speaker attributions, hedging/evasive Q&A signals, and unanswered "
+                        f"analyst questions.{meta_note}\n\n{concise_rule}"
+                    )
+                )
+                human_msg = HumanMessage(
+                    content=(
+                        f"Analyze the earnings call transcript below for ticker '{ticker}' and "
+                        "produce the structured TranscriptAnalysis output.\n\n"
+                        f"{text_chunk}"
+                    )
+                )
+                return [system_msg, human_msg]
+
+            try:
+                analysis = _invoke_structured(
+                    client,
+                    TranscriptAnalysis,
+                    _build_messages(budgeted_transcript, strict_concise=False),
+                )
+            except Exception as first_exc:
+                if not _is_token_limit_error(first_exc):
+                    raise
+                logger.warning(
+                    "transcript_analysis_node hit token limit for '%s'; retrying with "
+                    "condensed %d-char transcript.",
+                    ticker,
+                    DEFAULT_COMPACT_TRANSCRIPT_CHARS,
+                )
+                compact_transcript = _prepare_transcript_for_analysis(
+                    transcript_text, max_chars=DEFAULT_COMPACT_TRANSCRIPT_CHARS
+                )
+                analysis = _invoke_structured(
+                    client,
+                    TranscriptAnalysis,
+                    _build_messages(compact_transcript, strict_concise=True),
+                )
+
+            audit_entries: list[str] = []
+            if transcript_metadata is not None:
+                resolved_quarter = transcript_metadata.quarter or analysis.transcript_quarter
+                resolved_date = transcript_metadata.transcript_date or analysis.transcript_date
+                transcript_metadata = transcript_metadata.model_copy(
+                    update={"quarter": resolved_quarter, "transcript_date": resolved_date}
+                )
+                analysis = analysis.model_copy(
+                    update={
+                        "transcript_quarter": resolved_quarter,
+                        "transcript_date": resolved_date,
+                    }
+                )
+                audit_entries.append(
+                    f"Evaluated earnings transcript (source={transcript_metadata.source}, "
+                    f"quarter={resolved_quarter or 'N/A'}, "
+                    f"date={resolved_date or 'N/A'}, "
+                    f"reference={transcript_metadata.reference or 'N/A'})."
+                )
+
+            return {
+                "transcript_analysis": analysis,
+                "transcript_metadata": transcript_metadata,
+                "audit_trail": audit_entries,
+            }
         except Exception as exc:  # noqa: BLE001
             return {
                 "transcript_analysis": None,
@@ -362,17 +529,35 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                 else "Local fixture documents (no live SEC EDGAR filings)"
             )
 
+            raw_transcript_meta = state.get("transcript_metadata")
+            transcript_metadata = (
+                TranscriptAuditRecord.model_validate(raw_transcript_meta)
+                if raw_transcript_meta is not None
+                else None
+            )
+            transcript_provenance = (
+                f"Source: {transcript_metadata.source} | "
+                f"Quarter: {transcript_metadata.quarter or 'N/A'} | "
+                f"Call Date: {transcript_metadata.transcript_date or 'N/A'} | "
+                f"Reference: {transcript_metadata.reference or 'N/A'}"
+                if transcript_metadata is not None
+                else "None (no earnings transcript evaluated)"
+            )
+
             system_msg = SystemMessage(
                 content=(
                     f"{skill_prompt}\n\n"
                     "You are executing the Thesis Synthesis step of an institutional equity "
-                    f"research workflow.\n{mode_instruction}"
+                    f"research workflow.\n{mode_instruction}\n"
+                    "When citing SEC filings or management earnings commentary, reference "
+                    "the exact filing dates and transcript quarter/date from provenance."
                 )
             )
             human_msg = HumanMessage(
                 content=(
                     f"Synthesize the InvestmentMemo for ticker '{ticker}'.\n\n"
                     f"### SEC Filing Provenance\n{provenance_block}\n\n"
+                    f"### Earnings Transcript Provenance\n{transcript_provenance}\n\n"
                     f"### Investment Thesis\n{thesis_section}\n\n"
                     f"### Verified NormalizedFinancials\n{financials_json}\n\n"
                     f"### TranscriptAnalysis\n{transcript_json}\n\n"
@@ -381,7 +566,10 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             )
             client = _resolve_llm(llm)
             memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
-            memo_updates: dict[str, Any] = {"source_filings": source_filings}
+            memo_updates: dict[str, Any] = {
+                "source_filings": source_filings,
+                "transcript_metadata": transcript_metadata,
+            }
             if not thesis_text:
                 memo_updates["pillar_verdicts"] = []
                 memo_updates["overall_thesis_status"] = "UNSPECIFIED"
@@ -449,6 +637,9 @@ def run_research(
     *,
     transcript_text: str | None = None,
     transcript_path: str | Path | None = None,
+    transcript_provider: str | TranscriptProvider | None = None,
+    transcript_source: str | None = None,
+    transcript_reference: str | None = None,
     thesis_path: str | Path | None = None,
     footnote_topics: Sequence[str] | None = None,
     extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
@@ -475,10 +666,13 @@ def run_research(
     if not resolved_thesis and thesis_path is not None:
         resolved_thesis = read_transcript_file(thesis_path)
 
-    resolved_transcript = load_transcript(
+    resolved_transcript, transcript_metadata = load_transcript_with_metadata(
         normalized_ticker,
         transcript_text=transcript_text,
         transcript_path=transcript_path,
+        provider=transcript_provider,
+        transcript_source=transcript_source,
+        transcript_reference=transcript_reference,
     )
 
     graph = build_research_graph(llm=llm)
@@ -497,6 +691,7 @@ def run_research(
         "transcript_analysis": None,
         "final_memo": None,
         "source_filings": [],
+        "transcript_metadata": transcript_metadata,
         "audit_trail": [],
         "errors": [],
     }
