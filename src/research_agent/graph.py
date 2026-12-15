@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -35,6 +35,21 @@ from research_agent.transcript_loader import load_transcript, read_transcript_fi
 
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
+
+NODE_PROGRESS: dict[str, tuple[int, str]] = {
+    "financial_analysis_node": (50, "Completed SEC filing & non-GAAP financial analysis"),
+    "compute_financials_node": (65, "Verified deterministic EBIT/FCF math & financial overrides"),
+    "transcript_analysis_node": (85, "Completed earnings call transcript analysis"),
+    "thesis_synthesis_node": (100, "Synthesized final investment research memo"),
+}
+
+_NODE_PROGRESS_WEIGHTS: dict[str, int] = {
+    "financial_analysis_node": 30,
+    "compute_financials_node": 15,
+    "transcript_analysis_node": 20,
+}
+
+_APPEND_LIST_STATE_KEYS: frozenset[str] = frozenset({"errors", "audit_trail"})
 
 _SCHEMA_REJECTION_MARKERS: tuple[str, ...] = (
     "additionalproperties",
@@ -412,6 +427,20 @@ def build_research_graph(llm: Any | None = None):
     return builder.compile()
 
 
+def _merge_state_update(
+    accumulated: dict[str, Any],
+    update: Mapping[str, Any],
+) -> None:
+    """Merge a LangGraph ``stream_mode='updates'`` node payload into ``ResearchState``."""
+    for key, value in update.items():
+        if key in _APPEND_LIST_STATE_KEYS:
+            existing = list(accumulated.get(key) or [])
+            addition = list(value or [])
+            accumulated[key] = [*existing, *addition]
+        else:
+            accumulated[key] = value
+
+
 def run_research(
     ticker: str,
     thesis_text: str | None = None,
@@ -422,10 +451,24 @@ def run_research(
     thesis_path: str | Path | None = None,
     footnote_topics: Sequence[str] | None = None,
     extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
+    on_progress: Callable[[int, str], None] | None = None,
+    show_progress: bool = False,
     llm: Any | None = None,
 ) -> ResearchState:
     """Execute the multi-agent research graph for ``ticker`` and return final state."""
     normalized_ticker = ticker.strip().upper()
+
+    progress_cb = on_progress
+    if progress_cb is None and show_progress:
+        def _default_printer(pct: int, message: str) -> None:
+            print(f"[{pct}%] {message}", flush=True)
+
+        progress_cb = _default_printer
+
+    last_pct = 0
+    if progress_cb is not None:
+        last_pct = 5
+        progress_cb(last_pct, f"Starting research pipeline for {normalized_ticker}...")
 
     resolved_thesis = (thesis_text or "").strip()
     if not resolved_thesis and thesis_path is not None:
@@ -456,4 +499,42 @@ def run_research(
         "audit_trail": [],
         "errors": [],
     }
-    return graph.invoke(initial_state)
+
+    if progress_cb is None:
+        return graph.invoke(initial_state)
+
+    last_pct = 20
+    progress_cb(last_pct, f"Loaded research inputs for {normalized_ticker}")
+
+    accumulated_state: dict[str, Any] = dict(initial_state)
+    for chunk in graph.stream(initial_state, stream_mode="updates"):
+        if not isinstance(chunk, Mapping):
+            continue
+        for node_name, node_update in chunk.items():
+            if isinstance(node_update, Mapping):
+                _merge_state_update(accumulated_state, node_update)
+
+            if node_name == "thesis_synthesis_node":
+                next_pct = 100
+                message = NODE_PROGRESS[node_name][1]
+            elif node_name in _NODE_PROGRESS_WEIGHTS:
+                next_pct = min(99, max(last_pct, last_pct + _NODE_PROGRESS_WEIGHTS[node_name]))
+                message = NODE_PROGRESS[node_name][1]
+                if (
+                    node_name == "transcript_analysis_node"
+                    and isinstance(node_update, Mapping)
+                    and node_update.get("transcript_analysis") is None
+                    and not node_update.get("errors")
+                ):
+                    message = "Skipped earnings transcript analysis (no transcript provided)"
+            elif node_name in NODE_PROGRESS:
+                target_pct, message = NODE_PROGRESS[node_name]
+                next_pct = max(last_pct, target_pct)
+            else:
+                next_pct = last_pct
+                message = f"Completed {node_name}"
+
+            last_pct = next_pct
+            progress_cb(next_pct, message)
+
+    return cast(ResearchState, accumulated_state)
