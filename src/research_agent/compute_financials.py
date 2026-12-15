@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -14,6 +15,8 @@ from research_agent.schemas import (
     ResearchState,
 )
 from research_agent.tools import verify_ebit_bridge
+
+logger = logging.getLogger(__name__)
 
 TreatmentType = Literal["ADDED_BACK", "DEDUCTED_AS_REAL_COST", "EXCLUDED"]
 VALID_TREATMENTS: frozenset[str] = frozenset(
@@ -708,10 +711,10 @@ def compute_financials_node(state: ResearchState) -> dict[str, Any]:
     """
     financials = state.get("financials")
     if financials is None:
+        msg = "compute_financials_node skipped: state['financials'] is None."
+        logger.warning("%s", msg)
         return {
-            "errors": [
-                "compute_financials_node skipped: state['financials'] is None."
-            ]
+            "errors": [msg]
         }
 
     try:
@@ -722,6 +725,8 @@ def compute_financials_node(state: ResearchState) -> dict[str, Any]:
             result["audit_trail"] = audit_trail
         return result
     except Exception as exc:  # noqa: BLE001
+        msg = f"compute_financials_node failed: {exc}"
+        logger.error("%s", msg)
         return {
-            "errors": [f"compute_financials_node failed: {exc}"],
+            "errors": [msg],
         }

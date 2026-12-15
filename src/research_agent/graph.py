@@ -44,6 +44,22 @@ DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
 DEFAULT_MAX_TRANSCRIPT_CHARS = 36_000
 DEFAULT_COMPACT_TRANSCRIPT_CHARS = 18_000
+DEFAULT_LLM_MAX_TOKENS = 8_192
+DEFAULT_LLM_MAX_TOKENS_CAP = 32_768
+
+VALID_REASONING_EFFORTS: frozenset[str] = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
+DEFAULT_STAGE_REASONING_EFFORT: dict[str, str] = {
+    "financial": "low",
+    "transcript": "low",
+    "synthesis": "medium",
+}
+_STAGE_REASONING_ENV_VARS: dict[str, str] = {
+    "financial": "LLM_FINANCIAL_REASONING_EFFORT",
+    "transcript": "LLM_TRANSCRIPT_REASONING_EFFORT",
+    "synthesis": "LLM_SYNTHESIS_REASONING_EFFORT",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +107,41 @@ _SCHEMA_REJECTION_MARKERS: tuple[str, ...] = (
 )
 
 
+def resolve_reasoning_effort(
+    stage: str | None = None,
+    *,
+    reasoning_effort: str | None = None,
+) -> str | None:
+    """Resolve and validate the configured OpenRouter/OpenAI reasoning effort."""
+    raw = reasoning_effort
+    if not raw and stage:
+        stage_env = _STAGE_REASONING_ENV_VARS.get(stage)
+        if stage_env:
+            raw = os.getenv(stage_env)
+    if not raw:
+        raw = os.getenv("LLM_REASONING_EFFORT")
+    if not raw and stage:
+        raw = DEFAULT_STAGE_REASONING_EFFORT.get(stage)
+    if not raw or not raw.strip():
+        return None
+    normalized = raw.strip().lower()
+    if normalized in {"default", "unset", "auto"}:
+        return None
+    if normalized not in VALID_REASONING_EFFORTS:
+        valid = ", ".join(sorted(VALID_REASONING_EFFORTS))
+        raise ValueError(
+            f"Invalid reasoning effort '{raw}'. Choose one of: {valid} (or 'default')."
+        )
+    return normalized
+
+
 def _get_llm(
     model: str | None = None,
     temperature: float = 0.0,
+    *,
+    stage: str | None = None,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> ChatOpenAI:
     """Create a configured ``ChatOpenAI`` client from environment variables."""
     load_dotenv()
@@ -102,18 +150,29 @@ def _get_llm(
     base_url = os.getenv("OPENROUTER_BASE_URL") or (
         DEFAULT_OPENROUTER_BASE_URL if os.getenv("OPENROUTER_API_KEY") else None
     )
+    resolved_max_tokens = (
+        max_tokens
+        if max_tokens is not None
+        else int(os.getenv("LLM_MAX_TOKENS", str(DEFAULT_LLM_MAX_TOKENS)))
+    )
+    resolved_effort = resolve_reasoning_effort(stage, reasoning_effort=reasoning_effort)
 
     kwargs: dict[str, Any] = {
         "model": resolved_model,
         "temperature": temperature,
         "timeout": float(os.getenv("LLM_TIMEOUT_SECONDS", "90")),
         "max_retries": int(os.getenv("LLM_MAX_RETRIES", "1")),
-        "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "8192")),
+        "max_tokens": resolved_max_tokens,
     }
     if api_key:
         kwargs["api_key"] = api_key
     if base_url:
         kwargs["base_url"] = base_url
+    if resolved_effort is not None:
+        if base_url and "openrouter" in base_url.lower():
+            kwargs["extra_body"] = {"reasoning": {"effort": resolved_effort}}
+        else:
+            kwargs["reasoning_effort"] = resolved_effort
 
     return ChatOpenAI(**kwargs)
 
@@ -206,7 +265,7 @@ def _validate_structured_result[TModel: BaseModel](result: Any, schema: type[TMo
     return schema.model_validate(result)
 
 
-def _invoke_structured[TModel: BaseModel](
+def _invoke_structured_once[TModel: BaseModel](
     llm: Any, schema: type[TModel], messages: list[Any]
 ) -> TModel:
     """Invoke an LLM for structured output with fallback for strict schema rejections."""
@@ -217,6 +276,12 @@ def _invoke_structured[TModel: BaseModel](
     except Exception as primary_exc:
         if not _is_schema_rejection_error(primary_exc):
             raise
+        logger.warning(
+            "%s primary structured output rejected schema (%s); retrying with "
+            "method='function_calling'.",
+            schema.__name__,
+            primary_exc,
+        )
 
         try:
             fallback_llm = llm.with_structured_output(schema, method="function_calling")
@@ -227,6 +292,11 @@ def _invoke_structured[TModel: BaseModel](
                 secondary_exc
             ):
                 raise
+            logger.warning(
+                "%s function_calling fallback failed (%s); retrying with raw JSON schema prompt.",
+                schema.__name__,
+                secondary_exc,
+            )
 
             schema_json = json.dumps(schema.model_json_schema(), indent=2)
             json_messages = [
@@ -243,9 +313,80 @@ def _invoke_structured[TModel: BaseModel](
             return schema.model_validate_json(payload)
 
 
-def _resolve_llm(llm: Any | None) -> Any:
+def _with_bumped_max_tokens(
+    client: Any,
+    *,
+    cap: int | None = None,
+) -> tuple[Any, int | None]:
+    """Return ``(updated_client, new_max_tokens)`` if ``client`` supports bumping ``max_tokens``."""
+    max_cap = (
+        cap
+        if cap is not None
+        else int(os.getenv("LLM_MAX_TOKENS_CAP", str(DEFAULT_LLM_MAX_TOKENS_CAP)))
+    )
+    current = getattr(client, "max_tokens", None)
+    if not isinstance(current, int) or isinstance(current, bool) or current <= 0:
+        return client, None
+    effective_cap = max(max_cap, current)
+    bumped = min(effective_cap, max(current * 2, current + 8_192))
+    if bumped <= current:
+        return client, None
+    if hasattr(client, "model_copy"):
+        return client.model_copy(update={"max_tokens": bumped}), bumped
+    if hasattr(client, "bind"):
+        return client.bind(max_tokens=bumped), bumped
+    return client, None
+
+
+def _invoke_structured[TModel: BaseModel](
+    llm: Any,
+    schema: type[TModel],
+    messages: list[Any],
+    *,
+    retry_on_token_limit: bool = True,
+    max_token_limit_retries: int = 2,
+) -> TModel:
+    """Invoke structured output and retry with bumped ``max_tokens`` on token limits."""
+    current_client = llm
+    attempts = 0
+    while True:
+        try:
+            return _invoke_structured_once(current_client, schema, messages)
+        except Exception as exc:
+            if not _is_token_limit_error(exc):
+                raise
+            if not retry_on_token_limit or attempts >= max_token_limit_retries:
+                logger.error(
+                    "%s structured output exhausted token-limit retries (%d/%d): %s",
+                    schema.__name__,
+                    attempts,
+                    max_token_limit_retries,
+                    exc,
+                )
+                raise
+            next_client, bumped = _with_bumped_max_tokens(current_client)
+            if bumped is None:
+                logger.error(
+                    "%s structured output hit token limit and client cannot bump max_tokens: %s",
+                    schema.__name__,
+                    exc,
+                )
+                raise
+            attempts += 1
+            logger.warning(
+                "%s structured output hit token limit; retrying with max_tokens=%d "
+                "(attempt %d/%d).",
+                schema.__name__,
+                bumped,
+                attempts,
+                max_token_limit_retries,
+            )
+            current_client = next_client
+
+
+def _resolve_llm(llm: Any | None, *, stage: str | None = None) -> Any:
     """Return an injected LLM or instantiate the default configured client."""
-    return llm if llm is not None else _get_llm()
+    return llm if llm is not None else _get_llm(stage=stage)
 
 
 def _make_financial_analysis_node(llm: Any | None = None):
@@ -317,7 +458,7 @@ def _make_financial_analysis_node(llm: Any | None = None):
                     f"{documents_text}"
                 )
             )
-            client = _resolve_llm(llm)
+            client = _resolve_llm(llm, stage="financial")
             financials = _invoke_structured(client, NormalizedFinancials, [system_msg, human_msg])
             return {
                 "financials": financials,
@@ -325,10 +466,12 @@ def _make_financial_analysis_node(llm: Any | None = None):
                 "audit_trail": audit_entries,
             }
         except Exception as exc:  # noqa: BLE001
+            err_msg = f"financial_analysis_node failed for '{ticker}': {exc}"
+            logger.error("%s", err_msg)
             return {
                 "financials": None,
                 "source_filings": [],
-                "errors": [f"financial_analysis_node failed for '{ticker}': {exc}"],
+                "errors": [err_msg],
             }
 
     return financial_analysis_node
@@ -373,7 +516,7 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                     f"date={transcript_metadata.transcript_date or 'Unknown'}."
                 )
 
-            client = _resolve_llm(llm)
+            client = _resolve_llm(llm, stage="transcript")
             budgeted_transcript = _prepare_transcript_for_analysis(
                 transcript_text, max_chars=DEFAULT_MAX_TRANSCRIPT_CHARS
             )
@@ -413,21 +556,24 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                     client,
                     TranscriptAnalysis,
                     _build_messages(budgeted_transcript, strict_concise=False),
+                    retry_on_token_limit=False,
                 )
             except Exception as first_exc:
                 if not _is_token_limit_error(first_exc):
                     raise
+                retry_client, bumped = _with_bumped_max_tokens(client)
                 logger.warning(
                     "transcript_analysis_node hit token limit for '%s'; retrying with "
-                    "condensed %d-char transcript.",
+                    "condensed %d-char transcript%s.",
                     ticker,
                     DEFAULT_COMPACT_TRANSCRIPT_CHARS,
+                    f" and max_tokens={bumped}" if bumped is not None else "",
                 )
                 compact_transcript = _prepare_transcript_for_analysis(
                     transcript_text, max_chars=DEFAULT_COMPACT_TRANSCRIPT_CHARS
                 )
                 analysis = _invoke_structured(
-                    client,
+                    retry_client,
                     TranscriptAnalysis,
                     _build_messages(compact_transcript, strict_concise=True),
                 )
@@ -458,9 +604,11 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                 "audit_trail": audit_entries,
             }
         except Exception as exc:  # noqa: BLE001
+            err_msg = f"transcript_analysis_node failed for '{ticker}': {exc}"
+            logger.error("%s", err_msg)
             return {
                 "transcript_analysis": None,
-                "errors": [f"transcript_analysis_node failed for '{ticker}': {exc}"],
+                "errors": [err_msg],
             }
 
     return transcript_analysis_node
@@ -576,7 +724,7 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                     f"### Upstream Pipeline Errors\n{errors_block}"
                 )
             )
-            client = _resolve_llm(llm)
+            client = _resolve_llm(llm, stage="synthesis")
             memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
             memo_updates: dict[str, Any] = {
                 "source_filings": source_filings,
@@ -595,9 +743,11 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                 "final_memo": memo,
             }
         except Exception as exc:  # noqa: BLE001
+            err_msg = f"thesis_synthesis_node failed for '{ticker}': {exc}"
+            logger.error("%s", err_msg)
             return {
                 "final_memo": None,
-                "errors": [f"thesis_synthesis_node failed for '{ticker}': {exc}"],
+                "errors": [err_msg],
             }
 
     return thesis_synthesis_node
@@ -722,6 +872,11 @@ def run_research(
             if isinstance(node_update, Mapping):
                 _merge_state_update(accumulated_state, node_update)
 
+            node_errors = (
+                list(node_update.get("errors") or [])
+                if isinstance(node_update, Mapping)
+                else []
+            )
             if node_name == "thesis_synthesis_node":
                 next_pct = 100
                 message = NODE_PROGRESS[node_name][1]
@@ -732,7 +887,7 @@ def run_research(
                     node_name == "transcript_analysis_node"
                     and isinstance(node_update, Mapping)
                     and node_update.get("transcript_analysis") is None
-                    and not node_update.get("errors")
+                    and not node_errors
                 ):
                     message = "Skipped earnings transcript analysis (no transcript provided)"
             elif node_name in NODE_PROGRESS:
@@ -741,6 +896,9 @@ def run_research(
             else:
                 next_pct = last_pct
                 message = f"Completed {node_name}"
+
+            if node_errors:
+                message = f"{node_name} finished with errors: {'; '.join(str(e) for e in node_errors)}"
 
             last_pct = next_pct
             progress_cb(next_pct, message)

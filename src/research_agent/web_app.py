@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import io
 import json
+import logging
 import os
 import re
+import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +34,16 @@ SAMPLE_COMPANIES: dict[str, str] = {
     "WIDG": "WIDG — Widget Cloud Co. (Demo)",
 }
 FIXTURE_TICKERS: tuple[str, ...] = tuple(SAMPLE_COMPANIES.keys())
+CONSOLE_LOG_MAX_LINES = 500
+_IGNORED_LOG_PREFIXES: tuple[str, ...] = (
+    "nicegui",
+    "uvicorn",
+    "websockets",
+    "watchfiles",
+    "engineio",
+    "socketio",
+)
+_CONSOLE_CAPTURE_LOGGERS: tuple[str, ...] = ("research_agent", "edgar", "httpx", "openai")
 _TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-]{1,10}$")
 
 
@@ -137,6 +152,18 @@ def serialize_research_state(state: ResearchState) -> str:
     return json.dumps(_to_jsonable(dict(state)), indent=2)
 
 
+def resolve_reload_enabled() -> bool:
+    """Enable NiceGUI/Uvicorn auto-reload locally while disabling it on Render."""
+    explicit = os.getenv("NICEGUI_RELOAD")
+    if explicit is not None and explicit.strip():
+        normalized = explicit.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return os.getenv("RENDER", "").strip().lower() not in {"1", "true", "yes"}
+
+
 def _status_badge_color(status: str) -> str:
     """Map thesis or pillar status strings to Quasar badge colors."""
     return {
@@ -145,6 +172,115 @@ def _status_badge_color(status: str) -> str:
         "BROKEN": "negative",
         "UNSPECIFIED": "grey-7",
     }.get(status, "primary")
+
+
+class _ConsoleLogHandler(logging.Handler):
+    """Forward Python logging records to a UI console callback without UI feedback loops."""
+
+    def __init__(self, on_line: Callable[[str], None], level: int = logging.INFO) -> None:
+        super().__init__(level=level)
+        self._on_line = on_line
+        self.setFormatter(
+            logging.Formatter(
+                "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+                datefmt="%H:%M:%S",
+            )
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.name.startswith(_IGNORED_LOG_PREFIXES):
+            return
+        with contextlib.suppress(Exception):
+            rendered = self.format(record)
+            for line in rendered.splitlines():
+                if line.strip():
+                    self._on_line(line)
+
+
+class _TeeTextIO(io.TextIOBase):
+    """Tee text stream output to both the underlying stream and a line callback."""
+
+    def __init__(self, stream: Any, on_line: Callable[[str], None]) -> None:
+        self._stream = stream
+        self._on_line = on_line
+        self._buffer = ""
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._stream, "encoding", "utf-8") or "utf-8"
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._stream, "isatty", lambda: False)())
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        with contextlib.suppress(Exception):
+            if self._stream is not None:
+                self._stream.write(s)
+        self._buffer += s
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            stripped = line.rstrip("\r")
+            if stripped:
+                with contextlib.suppress(Exception):
+                    self._on_line(stripped)
+        return len(s)
+
+    def flush(self) -> None:
+        with contextlib.suppress(Exception):
+            if self._stream is not None:
+                self._stream.flush()
+
+    def flush_remaining(self) -> None:
+        """Emit any trailing partial line buffered without a newline."""
+        self.flush()
+        trailing = self._buffer.rstrip("\r")
+        self._buffer = ""
+        if trailing:
+            with contextlib.suppress(Exception):
+                self._on_line(trailing)
+
+
+@contextlib.contextmanager
+def capture_console_output(on_line: Callable[[str], None]) -> Iterator[None]:
+    """Capture logging records and stdout/stderr lines for the active research run."""
+    root_logger = logging.getLogger()
+    handler = _ConsoleLogHandler(on_line, level=logging.INFO)
+    root_logger.addHandler(handler)
+
+    prior_levels: list[tuple[logging.Logger, int]] = []
+    for logger_name in _CONSOLE_CAPTURE_LOGGERS:
+        target_logger = logging.getLogger(logger_name)
+        prior_levels.append((target_logger, target_logger.level))
+        if target_logger.level == logging.NOTSET or target_logger.level > logging.INFO:
+            target_logger.setLevel(logging.INFO)
+
+    stdout_tee = _TeeTextIO(sys.stdout if sys.stdout is not None else io.StringIO(), on_line)
+    stderr_tee = _TeeTextIO(sys.stderr if sys.stderr is not None else io.StringIO(), on_line)
+
+    try:
+        with contextlib.redirect_stdout(stdout_tee), contextlib.redirect_stderr(stderr_tee):
+            yield
+    finally:
+        stdout_tee.flush_remaining()
+        stderr_tee.flush_remaining()
+        root_logger.removeHandler(handler)
+        for target_logger, prev_level in prior_levels:
+            target_logger.setLevel(prev_level)
+
+
+def _run_research_with_console(
+    on_line: Callable[[str], None],
+    ticker: str,
+    **kwargs: Any,
+) -> ResearchState:
+    """Execute ``run_research`` while forwarding console output to ``on_line``."""
+    with capture_console_output(on_line):
+        return run_research(ticker, **kwargs)
 
 
 def format_filings_evaluated_label(memo: InvestmentMemo) -> str:
@@ -499,6 +635,7 @@ def research_page(client: Client) -> None:
             memo_tab = ui.tab("Memo & Takeaways", icon="summarize")
             financials_tab = ui.tab("House Financials", icon="account_balance")
             audit_tab = ui.tab("Audit & Filings", icon="fact_check")
+            console_tab = ui.tab("Console", icon="terminal")
 
         with ui.tab_panels(tabs, value=memo_tab).classes("w-full"):
             with ui.tab_panel(memo_tab):
@@ -513,6 +650,21 @@ def research_page(client: Client) -> None:
                     ui.label("Run research to inspect SEC provenance and audit logs.").classes(
                         "text-grey"
                     )
+            with ui.tab_panel(console_tab), ui.card().classes("w-full"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Live Console Output").classes("text-subtitle1 font-bold")
+                    ui.button(
+                        "Clear Console",
+                        icon="delete_sweep",
+                        on_click=lambda: console_log.clear(),
+                    ).props("outline size=sm")
+                ui.label(
+                    "Streams pipeline milestones, application logs, and stdout/stderr "
+                    f"(retained up to {CONSOLE_LOG_MAX_LINES} lines)."
+                ).classes("text-xs text-grey")
+                console_log = ui.log(max_lines=CONSOLE_LOG_MAX_LINES).classes(
+                    "w-full h-96 font-mono text-xs bg-grey-10 text-grey-2 rounded p-2"
+                )
 
     async def _on_run_clicked() -> None:
         try:
@@ -532,14 +684,30 @@ def research_page(client: Client) -> None:
         spinner.set_visibility(True)
         progress_bar.set_value(0.02)
         status_label.set_text(f"Initializing research for {ticker}...")
+        console_log.push(f"=== Starting research run for {ticker} ===")
 
         loop = asyncio.get_running_loop()
+
+        def _push_console_line(line: str) -> None:
+            if client.is_deleted or client.id not in Client.instances:
+                return
+            console_log.push(line)
+
+        def _on_console_line(line: str) -> None:
+            if client.is_deleted or client.id not in Client.instances:
+                return
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(_push_console_line, line)
+            except RuntimeError:
+                pass
 
         def _apply_progress(pct: int, msg: str) -> None:
             if client.is_deleted or client.id not in Client.instances:
                 return
             progress_bar.set_value(max(0.0, min(1.0, pct / 100.0)))
             status_label.set_text(f"[{pct}%] {msg}")
+            console_log.push(f"[{pct}%] {msg}")
 
         def _on_progress(pct: int, msg: str) -> None:
             if client.is_deleted or client.id not in Client.instances:
@@ -563,7 +731,8 @@ def research_page(client: Client) -> None:
 
         try:
             result_state = await run.io_bound(
-                run_research,
+                _run_research_with_console,
+                _on_console_line,
                 ticker,
                 thesis_text=run_kwargs["thesis_text"],
                 transcript_text=run_kwargs["transcript_text"],
@@ -577,12 +746,26 @@ def research_page(client: Client) -> None:
                 _render_financials_tab(financials_container, result_state.get("financials"))
                 _render_audit_tab(audit_container, result_state, serialized_json, ticker)
                 progress_bar.set_value(1.0)
-                status_label.set_text(f"[100%] Completed research for {ticker}")
-                ui.notify(f"Research complete for {ticker}", type="positive")
+                run_errors = result_state.get("errors") or []
+                for err in run_errors:
+                    console_log.push(f"[ERROR] {err}")
+                if run_errors:
+                    summary = f"[100%] Completed research for {ticker} with {len(run_errors)} error(s)"
+                    status_label.set_text(summary)
+                    console_log.push(summary)
+                    ui.notify(
+                        f"Research completed for {ticker} with {len(run_errors)} error(s)",
+                        type="warning",
+                    )
+                else:
+                    status_label.set_text(f"[100%] Completed research for {ticker}")
+                    console_log.push(f"[100%] Completed research for {ticker}")
+                    ui.notify(f"Research complete for {ticker}", type="positive")
             del result_state
         except Exception as exc:  # noqa: BLE001
             if not client.is_deleted and client.id in Client.instances:
                 status_label.set_text(f"Failed: {exc}")
+                console_log.push(f"[ERROR] Research run failed: {exc}")
                 ui.notify(f"Research run failed: {exc}", type="negative")
         finally:
             if not client.is_deleted and client.id in Client.instances:
@@ -595,11 +778,14 @@ def research_page(client: Client) -> None:
 
 def main() -> None:
     """Start the NiceGUI web interface."""
+    reload_enabled = resolve_reload_enabled()
     ui.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
         title="Institutional Investment Research Agent",
-        reload=False,
+        reload=reload_enabled,
+        uvicorn_reload_dirs=str(Path(__file__).resolve().parent),
+        uvicorn_reload_includes="*.py",
         show=False,
     )
 

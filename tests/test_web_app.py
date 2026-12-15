@@ -3,26 +3,34 @@
 from __future__ import annotations
 
 import json
+import logging
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
+from pydantic import BaseModel
 
 from research_agent.schemas import (
     FilingAuditRecord,
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
+    TranscriptAnalysis,
     TranscriptAuditRecord,
 )
 from research_agent.web_app import (
     LIVE_MODE_LABEL,
     SAMPLE_COMPANIES,
     SAMPLE_MODE_LABEL,
+    _run_research_with_console,
     build_run_research_kwargs,
+    capture_console_output,
     decode_transcript_upload,
     format_filings_evaluated_label,
     is_sample_mode,
+    resolve_reload_enabled,
     resolve_target_ticker,
     serialize_research_state,
 )
@@ -235,3 +243,128 @@ def test_format_filings_evaluated_label() -> None:
 
     empty_live_memo = fixture_memo.model_copy(update={"ticker": "UNKNOWNCO"})
     assert format_filings_evaluated_label(empty_live_memo) == "Filings Evaluated — None recorded"
+
+
+def test_capture_console_output_logs_and_streams() -> None:
+    lines: list[str] = []
+    root_logger = logging.getLogger()
+    initial_handler_count = len(root_logger.handlers)
+    ra_logger = logging.getLogger("research_agent.console_test")
+    nicegui_logger = logging.getLogger("nicegui.server")
+    parent_ra = logging.getLogger("research_agent")
+    prior_ra_level = parent_ra.level
+
+    with capture_console_output(lines.append):
+        ra_logger.info("Fetching live SEC packet for AAPL")
+        nicegui_logger.warning("Ignored nicegui internal warning")
+        print("stdout hello")
+        print("stderr warning", file=sys.stderr)
+        sys.stdout.write("trailing partial")
+
+    assert len(root_logger.handlers) == initial_handler_count
+    assert parent_ra.level == prior_ra_level
+
+    assert any(
+        "INFO | research_agent.console_test | Fetching live SEC packet for AAPL" in line
+        for line in lines
+    )
+    assert not any("nicegui.server" in line for line in lines)
+    assert "stdout hello" in lines
+    assert "stderr warning" in lines
+    assert "trailing partial" in lines
+
+    # Handler cleanup still holds on exception
+    with pytest.raises(RuntimeError, match="boom"), capture_console_output(lines.append):
+        raise RuntimeError("boom")
+    assert len(root_logger.handlers) == initial_handler_count
+
+
+def test_resolve_reload_enabled_defaults_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("NICEGUI_RELOAD", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
+    assert resolve_reload_enabled() is True
+
+    monkeypatch.setenv("RENDER", "true")
+    assert resolve_reload_enabled() is False
+
+    monkeypatch.setenv("NICEGUI_RELOAD", "true")
+    assert resolve_reload_enabled() is True
+
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("NICEGUI_RELOAD", "false")
+    assert resolve_reload_enabled() is False
+
+
+def test_console_captures_token_bumps_retries_and_node_errors() -> None:
+    console_lines: list[str] = []
+    progress_events: list[tuple[int, str]] = []
+
+    sample_fin = NormalizedFinancials(
+        ticker="ACME",
+        period="Q3 2026",
+        gaap_operating_income=10.5,
+        house_adjusted_ebit=10.5,
+        house_free_cash_flow=-14.2,
+        adjustments=[],
+        accounting_red_flags=[],
+    )
+    sample_memo = InvestmentMemo(
+        ticker="ACME",
+        executive_summary="Summary despite transcript error.",
+        overall_thesis_status="UNSPECIFIED",
+        pillar_verdicts=[],
+        key_financial_takeaways=["Takeaway"],
+        recommended_follow_up_questions=["Question"],
+    )
+
+    class _RetryingFailingLLM:
+        def __init__(self, max_tokens: int = 8192) -> None:
+            self.max_tokens = max_tokens
+
+        def model_copy(self, *, update: dict[str, Any]) -> _RetryingFailingLLM:
+            return _RetryingFailingLLM(max_tokens=update["max_tokens"])
+
+        def with_structured_output(
+            self, schema: type[BaseModel], *, method: str | None = None
+        ) -> Any:
+            parent = self
+
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    if schema is NormalizedFinancials:
+                        if parent.max_tokens == 8192:
+                            raise RuntimeError(
+                                "Could not parse response content as the length limit was reached"
+                            )
+                        return sample_fin
+                    if schema is TranscriptAnalysis:
+                        raise ValueError("Simulated transcript failure")
+                    if schema is InvestmentMemo:
+                        if method != "function_calling":
+                            raise RuntimeError("json_schema strict additionalProperties rejected")
+                        return sample_memo
+                    raise AssertionError(f"Unexpected schema {schema}")
+
+            return _Runner()
+
+    state = _run_research_with_console(
+        console_lines.append,
+        "ACME",
+        llm=_RetryingFailingLLM(max_tokens=8192),
+        on_progress=lambda pct, msg: (
+            progress_events.append((pct, msg)),
+            console_lines.append(f"[{pct}%] {msg}"),
+        ),
+    )
+
+    assert len(state["errors"]) == 1
+    assert "transcript_analysis_node failed for 'ACME'" in state["errors"][0]
+
+    combined = "\n".join(console_lines)
+    assert "retrying with max_tokens=16384" in combined
+    assert "retrying with method='function_calling'" in combined
+    assert "transcript_analysis_node failed for 'ACME'" in combined
+    assert "transcript_analysis_node finished with errors" in combined
+    assert any(pct == 100 for pct, _ in progress_events)

@@ -989,3 +989,99 @@ def test_ytd_vs_3m_margin_calculations() -> None:
     assert updated.extra_metrics["house_fcf_margin_pct"] == 28.17
     assert updated.extra_metrics["sbc_pct_of_revenue"] == 3.11
 
+
+def test_reasoning_effort_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-stage reasoning effort defaults cleanly and honors env overrides."""
+    monkeypatch.setattr(graph, "load_dotenv", lambda: None)
+    for var in (
+        "LLM_REASONING_EFFORT",
+        "LLM_FINANCIAL_REASONING_EFFORT",
+        "LLM_TRANSCRIPT_REASONING_EFFORT",
+        "LLM_SYNTHESIS_REASONING_EFFORT",
+        "OPENAI_API_KEY",
+        "OPENROUTER_BASE_URL",
+        "LLM_MAX_TOKENS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+
+    fin_llm = graph._get_llm(stage="financial")
+    tr_llm = graph._get_llm(stage="transcript")
+    syn_llm = graph._get_llm(stage="synthesis")
+
+    assert fin_llm.extra_body == {"reasoning": {"effort": "low"}}
+    assert tr_llm.extra_body == {"reasoning": {"effort": "low"}}
+    assert syn_llm.extra_body == {"reasoning": {"effort": "medium"}}
+
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "minimal")
+    monkeypatch.setenv("LLM_SYNTHESIS_REASONING_EFFORT", "high")
+    assert graph._get_llm(stage="financial").extra_body == {"reasoning": {"effort": "minimal"}}
+    assert graph._get_llm(stage="synthesis").extra_body == {"reasoning": {"effort": "high"}}
+
+    monkeypatch.setenv("LLM_FINANCIAL_REASONING_EFFORT", "default")
+    assert graph._get_llm(stage="financial").extra_body is None
+
+    monkeypatch.setenv("LLM_FINANCIAL_REASONING_EFFORT", "bogus")
+    with pytest.raises(ValueError, match="Invalid reasoning effort"):
+        graph.resolve_reasoning_effort("financial")
+
+    # Non-OpenRouter endpoint uses top-level reasoning_effort instead of OpenRouter extra_body
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_FINANCIAL_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    openai_llm = graph._get_llm(stage="financial")
+    assert openai_llm.extra_body is None
+    assert openai_llm.reasoning_effort == "low"
+
+
+def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> None:
+    """Structured invocation retries with higher max_tokens when length limit triggers."""
+    from langchain_core.messages import HumanMessage
+
+    sample_fin = _sample_financials()
+    observed_max_tokens: list[int] = []
+
+    class _BumpingClient:
+        def __init__(self, max_tokens: int = 8192, *, always_fail: bool = False) -> None:
+            self.max_tokens = max_tokens
+            self._always_fail = always_fail
+
+        def model_copy(self, *, update: dict[str, Any]) -> _BumpingClient:
+            return _BumpingClient(
+                max_tokens=update["max_tokens"],
+                always_fail=self._always_fail,
+            )
+
+        def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+            parent = self
+
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    observed_max_tokens.append(parent.max_tokens)
+                    if parent._always_fail or parent.max_tokens < 16_000:
+                        raise RuntimeError(
+                            "Could not parse response content as the length limit was reached"
+                        )
+                    return sample_fin
+
+            return _Runner()
+
+    result = graph._invoke_structured(
+        _BumpingClient(max_tokens=8192),
+        NormalizedFinancials,
+        [HumanMessage(content="Extract ACME")],
+    )
+    assert result == sample_fin
+    assert observed_max_tokens == [8192, 16384]
+
+    observed_max_tokens.clear()
+    with pytest.raises(RuntimeError, match="length limit"):
+        graph._invoke_structured(
+            _BumpingClient(max_tokens=8192, always_fail=True),
+            NormalizedFinancials,
+            [HumanMessage(content="Extract ACME")],
+        )
+    assert observed_max_tokens == [8192, 16384, 32768]
+
+
