@@ -13,8 +13,12 @@ services:
       - key: PYTHON_VERSION
         value: "3.12.8"
       - key: DEFAULT_MODEL
-        value: google/gemini-2.5-pro
+        value: "google/gemini-4-hydrogen"
       - key: OPENROUTER_API_KEY
         sync: false
       - key: SEC_EDGAR_IDENTITY
         sync: false
+      - key: ALPHAVANTAGE_API_KEY
+        sync: false
+      - key: TRANSCRIPT_PROVIDER
+        value: "alpha_vantage"
