@@ -440,7 +440,8 @@ def _merge_state_update(
         else:
             accumulated[key] = value
 
-
+# TODO: Replace static stage weights with dynamic active-node step count,
+# custom stream sub-steps, and empirical node runtime weighting.
 def run_research(
     ticker: str,
     thesis_text: str | None = None,

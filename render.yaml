@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: investment-research-agent
+    runtime: python
+    plan: starter
+    region: virginia
+    branch: main
+    autoDeploy: true
+    buildCommand: |
+      pip install --upgrade pip uv
+      uv sync --frozen --no-dev
+    startCommand: uv run python -m research_agent.web_app
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DEFAULT_MODEL
+        value: google/gemini-2.5-pro
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: SEC_EDGAR_IDENTITY
+        sync: false
