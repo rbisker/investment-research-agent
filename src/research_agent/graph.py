@@ -286,23 +286,36 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                 else "None"
             )
 
-            thesis_section = (
-                thesis_text
-                if thesis_text
-                else (
-                    "NOT PROVIDED — run a filing-only fundamental & accounting red-flag "
-                    "assessment. Decompose 2-3 falsifiable core financial/operational pillars "
-                    "implied by the SEC filings and earnings release, grade each pillar "
-                    "('INTACT', 'AT-RISK', or 'BROKEN'), and highlight key accounting risks."
+            if thesis_text:
+                mode_instruction = (
+                    "OPERATING MODE: THESIS MODE. Decompose the investment thesis into "
+                    "falsifiable pillars, grade each pillar ('INTACT', 'AT-RISK', or 'BROKEN') "
+                    "against the verified house-normalized financials and transcript signals, "
+                    "and roll up overall_thesis_status."
                 )
-            )
+                thesis_section = thesis_text
+            else:
+                mode_instruction = (
+                    "OPERATING MODE: QUARTERLY TAKEAWAY MODE (no thesis provided). "
+                    "You MUST set `pillar_verdicts = []` and `overall_thesis_status = "
+                    "\"UNSPECIFIED\"`. Do NOT fabricate or infer thesis pillars. Instead, "
+                    "synthesize the quarter's primary fundamental, accounting-quality, and "
+                    "management-commentary takeaways into `executive_summary`, "
+                    "`key_financial_takeaways` (5-7 concrete, citation-backed bullets covering "
+                    "GAAP vs. House EBIT/FCF bridges, ASC 350-40/SBC/restructuring impacts, "
+                    "gross margin & RPO/working-capital trends, and transcript tone/guidance/"
+                    "evasive Q&A signals if present), and `recommended_follow_up_questions`."
+                )
+                thesis_section = (
+                    "NOT PROVIDED — operating in Quarterly Takeaway Mode "
+                    "(set pillar_verdicts=[] and overall_thesis_status='UNSPECIFIED')."
+                )
 
             system_msg = SystemMessage(
                 content=(
                     f"{skill_prompt}\n\n"
-                    "You are executing the Thesis Pressure-Test Synthesis step of an "
-                    "institutional equity research workflow. Pressure-test every pillar "
-                    "against the verified house-normalized financials and transcript signals."
+                    "You are executing the Thesis Synthesis step of an institutional equity "
+                    f"research workflow.\n{mode_instruction}"
                 )
             )
             human_msg = HumanMessage(
@@ -316,7 +329,14 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             )
             client = _resolve_llm(llm)
             memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
-            if memo.pillar_verdicts:
+            if not thesis_text:
+                memo = memo.model_copy(
+                    update={
+                        "pillar_verdicts": [],
+                        "overall_thesis_status": "UNSPECIFIED",
+                    }
+                )
+            elif memo.pillar_verdicts:
                 memo = memo.model_copy(
                     update={
                         "overall_thesis_status": derive_overall_thesis_status(

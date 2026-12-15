@@ -10,7 +10,7 @@ from pptx import Presentation
 from pptx.util import Inches
 from pydantic import BaseModel, ValidationError
 
-from research_agent import tools
+from research_agent import graph, tools
 from research_agent.compute_financials import (
     apply_financial_overrides,
     compute_derived_metrics,
@@ -806,3 +806,53 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
     statuses = [v.status for v in final_state["final_memo"].pillar_verdicts]
     assert statuses == ["INTACT", "AT-RISK", "BROKEN"]
     assert final_state["final_memo"].overall_thesis_status == "BROKEN"
+
+
+def test_quarterly_takeaway_mode_when_thesis_text_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Schema permits empty pillar_verdicts (default_factory) and UNSPECIFIED status
+    default_memo = InvestmentMemo(
+        ticker="LIVE",
+        executive_summary="Clean quarterly earnings quality summary.",
+        overall_thesis_status="UNSPECIFIED",
+        key_financial_takeaways=[
+            "GAAP EBIT $40.0M vs Management Non-GAAP $85.0M (10-Q Item 2).",
+        ],
+        recommended_follow_up_questions=["Clarify H2 GPU capex cadence."],
+    )
+    assert default_memo.pillar_verdicts == []
+    assert default_memo.overall_thesis_status == "UNSPECIFIED"
+
+    # 2. End-to-end graph safeguard clears fabricated pillars if thesis_text is empty
+    monkeypatch.setattr(
+        graph,
+        "load_live_edgar_packet",
+        lambda ticker, **_kw: {"filing_text": f"Live packet for {ticker}"},
+    )
+    fabricated_llm_memo = InvestmentMemo(
+        ticker="LIVE",
+        executive_summary="Strong revenue growth offset by SBC dilution (10-Q Note 7).",
+        overall_thesis_status="INTACT",
+        pillar_verdicts=[_make_verdict("Fabricated Pillar", "INTACT")],
+        key_financial_takeaways=[
+            "GAAP Operating Income was $10.5M vs. House EBIT $10.5M (10-Q Item 1).",
+            "SBC was $42.0M or 17.8% of revenue (10-Q Note 7).",
+            "Restructuring appeared in 5 consecutive quarters (10-Q Note 9).",
+            "ASC 350-40 capitalized software additions rose 63.6% YoY (10-Q Note 5).",
+            "DSO expanded 7.5 days to 63.0 days (10-Q Note 11).",
+        ],
+        recommended_follow_up_questions=["Provide exact Q3 NDR."],
+    )
+    mock_llm = _MockResearchLLM(memo=fabricated_llm_memo)
+
+    final_state = run_research("LIVE", thesis_text="", llm=mock_llm)
+
+    assert final_state["errors"] == []
+    assert final_state["thesis_text"] == ""
+    assert final_state["final_memo"] is not None
+    assert final_state["final_memo"].overall_thesis_status == "UNSPECIFIED"
+    assert final_state["final_memo"].pillar_verdicts == []
+    assert final_state["final_memo"].executive_summary
+    assert len(final_state["final_memo"].key_financial_takeaways) == 5
+    assert "QUARTERLY TAKEAWAY MODE" in mock_llm.memo_inputs[0]

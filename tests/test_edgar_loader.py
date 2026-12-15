@@ -22,7 +22,6 @@ from research_agent.schemas import (
     AdjustmentLineItem,
     InvestmentMemo,
     NormalizedFinancials,
-    ThesisPillarVerdict,
 )
 
 
@@ -273,19 +272,13 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
     )
     live_memo = InvestmentMemo(
         ticker="LIVECO",
-        executive_summary="Filing-only assessment completed cleanly without transcript.",
-        overall_thesis_status="INTACT",
-        pillar_verdicts=[
-            ThesisPillarVerdict(
-                pillar_name="Cash Flow Quality",
-                original_assumption="Positive 9M YTD House FCF",
-                status="INTACT",
-                supporting_evidence=["9M YTD House FCF is $120.0M."],
-                disconfirming_evidence=["None material."],
-                citations=["10-Q Statement of Cash Flows"],
-            )
+        executive_summary="Quarterly earnings-quality memo completed cleanly without transcript.",
+        overall_thesis_status="UNSPECIFIED",
+        pillar_verdicts=[],
+        key_financial_takeaways=[
+            "House EBIT equals GAAP EBIT ($40.0M) after excluding $45.0M SBC add-back (10-Q Note 7).",
+            "House FCF is $120.0M reported on a 9M_YTD cash flow basis (10-Q Statement of Cash Flows).",
         ],
-        key_financial_takeaways=["House FCF reported on 9M_YTD basis."],
         recommended_follow_up_questions=["Confirm standalone Q3 FCF conversion."],
     )
 
@@ -328,7 +321,10 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
     assert state["financials"] is not None
     assert state["financials"].extra_metrics["cash_flow_period_basis"] == "9M_YTD"
     assert state["final_memo"] is not None
+    assert state["final_memo"].overall_thesis_status == "UNSPECIFIED"
+    assert state["final_memo"].pillar_verdicts == []
     assert "Live EDGAR packet for LIVECO" in mock_llm.financial_inputs[0]
+    assert "QUARTERLY TAKEAWAY MODE" in mock_llm.memo_inputs[0]
     assert "NOT PROVIDED" in mock_llm.memo_inputs[0]
 
 

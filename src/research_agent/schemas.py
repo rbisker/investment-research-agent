@@ -9,19 +9,21 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ThesisStatus = Literal["INTACT", "AT-RISK", "BROKEN"]
+OverallThesisStatus = Literal["INTACT", "AT-RISK", "BROKEN", "UNSPECIFIED"]
 
 
 def derive_overall_thesis_status(
     pillar_verdicts: Sequence[ThesisPillarVerdict],
-) -> ThesisStatus:
+) -> OverallThesisStatus:
     """Deterministically roll up ``overall_thesis_status`` from pillar verdicts.
 
+    - ``UNSPECIFIED`` when ``pillar_verdicts`` is empty (Quarterly Takeaway Mode).
     - ``BROKEN`` if any pillar is ``BROKEN``.
     - ``AT-RISK`` if no pillar is ``BROKEN`` and at least one is ``AT-RISK``.
     - ``INTACT`` only when all pillars are ``INTACT``.
     """
     if not pillar_verdicts:
-        raise ValueError("pillar_verdicts must contain at least one ThesisPillarVerdict.")
+        return "UNSPECIFIED"
     statuses = {verdict.status for verdict in pillar_verdicts}
     if "BROKEN" in statuses:
         return "BROKEN"
@@ -201,17 +203,21 @@ class InvestmentMemo(BaseModel):
         ...,
         description="Concise investment committee summary of findings and thesis durability.",
     )
-    overall_thesis_status: ThesisStatus = Field(
+    overall_thesis_status: OverallThesisStatus = Field(
         ...,
         description=(
             "Aggregate verdict across all thesis pillars using deterministic roll-up: "
             "'BROKEN' if any pillar is BROKEN, 'AT-RISK' if no pillar is BROKEN and at "
-            "least one is AT-RISK, and 'INTACT' only when all pillars are INTACT."
+            "least one is AT-RISK, 'INTACT' only when all pillars are INTACT, or "
+            "'UNSPECIFIED' when no thesis_text is supplied (Quarterly Takeaway Mode)."
         ),
     )
     pillar_verdicts: list[ThesisPillarVerdict] = Field(
-        ...,
-        description="Individual pressure-test verdicts for each thesis pillar.",
+        default_factory=list,
+        description=(
+            "Individual pressure-test verdicts for each thesis pillar (empty list [] "
+            "when no thesis_text is supplied)."
+        ),
     )
     key_financial_takeaways: list[str] = Field(
         ...,
@@ -225,8 +231,7 @@ class InvestmentMemo(BaseModel):
     @model_validator(mode="after")
     def _enforce_overall_thesis_rollup(self) -> InvestmentMemo:
         """Enforce deterministic roll-up of ``overall_thesis_status`` from pillars."""
-        if self.pillar_verdicts:
-            self.overall_thesis_status = derive_overall_thesis_status(self.pillar_verdicts)
+        self.overall_thesis_status = derive_overall_thesis_status(self.pillar_verdicts)
         return self
 
 

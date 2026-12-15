@@ -6,10 +6,11 @@ description: Pressure-test an existing investment thesis by decomposing it into 
 # Investment Thesis Pressure-Test Methodology
 
 ## Objective
-Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnings call analysis (`TranscriptAnalysis`) against the original `thesis_text` to produce an objective, adversarial `InvestmentMemo`.
+Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnings call analysis (`TranscriptAnalysis`, if available) to produce an objective, citation-backed `InvestmentMemo`. Operate in **Thesis Mode** when `thesis_text` is provided, or **Quarterly Takeaway Mode** when `thesis_text` is empty.
 
-## Synthesis Protocol
+## Operating Modes
 
+### Mode A: Thesis Mode (`thesis_text` provided)
 1. **Decompose Thesis into Falsifiable Pillars**
    - Break the investment thesis into discrete, testable pillars with explicit quantitative assumptions (e.g., *"NDR >= 115%"*, *"True FCF margin > 20%"*, *"Gross margin expansion via pricing power"*).
    - Preserve each pillar's `original_assumption` verbatim or accurately summarized so goalposts are never shifted.
@@ -24,7 +25,21 @@ Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnin
    - `AT-RISK`: Leading indicators, early negative margin/working-capital trends, or disclosure opacity show meaningful drift toward a break trigger, but hard quantitative break thresholds are not yet breached.
    - `BROKEN`: Normalized financials or transcript disclosures directly breach an explicit quantitative or qualitative break trigger.
 
-4. **Strict Citation & Actionable Diligence**
+4. **Strict Citation & Roll-Up**
    - Every `ThesisPillarVerdict` must list both `supporting_evidence` and `disconfirming_evidence`, backed by primary-source `citations` (filing footnotes, financial tables, and transcript speaker quotes).
    - Set `overall_thesis_status` (`INTACT`, `AT-RISK`, or `BROKEN`) using the deterministic roll-up rule: `BROKEN` if any pillar is `BROKEN`, `AT-RISK` if no pillar is `BROKEN` and at least one is `AT-RISK`, and `INTACT` only when all pillars are `INTACT`.
    - Conclude with concrete `recommended_follow_up_questions` targeting unresolved gaps and `unanswered_analyst_questions`.
+
+### Mode B: Quarterly Takeaway Mode (`thesis_text` empty)
+1. **Do Not Fabricate Thesis Pillars**
+   - Set `pillar_verdicts = []` and `overall_thesis_status = "UNSPECIFIED"`.
+   - **Never** invent, infer, or synthesize hypothetical investment thesis pillars when no `thesis_text` was supplied.
+
+2. **Deliver a Citation-Backed Earnings Quality & Key Takeaways Memo**
+   - Use `executive_summary` to summarize overall quarterly earnings quality, cash conversion, and management credibility.
+   - Populate `key_financial_takeaways` with **5–7 concrete, citation-backed bullets** covering:
+     - GAAP vs. House EBIT and Free Cash Flow bridges (`house_adjusted_ebit`, `house_free_cash_flow`, and cash flow period basis such as `3M` vs. `9M_YTD`),
+     - ASC 350-40 capitalized software, SBC intensity (% of revenue), and restructuring recurrence impacts,
+     - Gross margin trajectory, RPO/deferred revenue momentum, and working-capital trends (DSO, AR vs. revenue growth, unbilled receivables), and
+     - Earnings call tone, guidance caveats, and evasive Q&A signals (when `TranscriptAnalysis` is present).
+   - Conclude with actionable `recommended_follow_up_questions` for ongoing primary diligence.
