@@ -575,7 +575,7 @@ def apply_financial_overrides(
         cap_sw_val = extra_metrics.get("capitalized_software_millions", 0.0)
         sbc_val = extra_metrics.get(
             "sbc_millions",
-            sum((_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)), Decimal("0")),
+            sum((_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)), Decimal(0)),
         )
         if ocf_val is not None:
             recomputed_fcf = recompute_house_free_cash_flow(

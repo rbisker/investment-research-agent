@@ -1,0 +1,204 @@
+{
+  "ticker": "WIDG",
+  "thesis_text": "# Investment Thesis Memo: Widget Cloud Co. (WIDG)\n**Position:** Long Equity | **Horizon:** 18\u201324 Months | **Last Updated:** Pre-Q3 2026 Earnings\n\n## Core Bull Thesis Summary\nWIDG is a high-retention enterprise workflow SaaS leader compounding revenue at ~20% annually while layering in AI automation modules. The bull thesis rests on durable 115%+ retention, insulated 76%+ GAAP gross margins, and operating leverage translating into >20% true Free Cash Flow margins.\n\n## Three Falsifiable Thesis Pillars\n\n### Pillar 1: Durable 115%+ Net Dollar Retention (NDR)\n- **Assumption:** WIDG sustains **Net Dollar Retention >= 115%** with full quarterly disclosure and RPO growth keeping pace with or exceeding ~20% YoY revenue growth.\n- **What Breaks It:** NDR falling below 115%, management withdrawing quarterly NDR disclosure, or RPO decelerating materially below revenue growth.\n\n### Pillar 2: Gross Margin Insulation (>= 76% Target)\n- **Assumption:** Core pricing power and infrastructure discipline keep **GAAP gross margins >= 76%**.\n- **What Breaks It:** GAAP gross margin breaching **< 74.5%** or evidence of broad-based promotional price discounting to defend renewals.\n\n### Pillar 3: Operating Leverage & True FCF Margin (> 20% ex-SBC)\n- **Assumption:** Revenue scaling over fixed operating expenses expands **true House Free Cash Flow margins (ex-SBC, capex, and capitalized software) above 20%**, while keeping SBC disciplined below 15% of revenue.\n- **What Breaks It:** True House FCF margin falling **< 10%** or **SBC exceeding 15% of revenue** alongside recurring restructuring masking cash-flow dilution.\n",
+  "financial_overrides": null,
+  "financials": {
+    "ticker": "WIDG",
+    "period": "Q3 2026",
+    "gaap_operating_income": 18.0,
+    "house_adjusted_ebit": 14.5,
+    "house_free_cash_flow": 13.5,
+    "adjustments": [
+      {
+        "item_name": "Stock-Based Compensation Expense",
+        "amount_millions": 55.5,
+        "treatment": "DEDUCTED_AS_REAL_COST",
+        "rationale": "SBC represents recurring employee compensation and real economic dilution (18.5% of revenue; diluted share count up 5.1% YoY). Never added back to House Adjusted EBIT or House FCF; contributes $0 to the GAAP EBIT bridge.",
+        "filing_citation": "10-Q Item 2 - Management Non-GAAP Reconciliation Table; Note 7 - Stock-Based Compensation"
+      },
+      {
+        "item_name": "Restructuring & Workforce Optimization Charges",
+        "amount_millions": 6.0,
+        "treatment": "EXCLUDED",
+        "rationale": "Fails the <2 of 8 quarters non-recurrence test because restructuring charges have occurred in four consecutive quarters (Q4 2025: $5.2M, Q1 2026: $5.8M, Q2 2026: $6.1M, Q3 2026: $6.0M). Treated as an ongoing operating cost and disallowed from add-backs ($0 EBIT bridge impact).",
+        "filing_citation": "10-Q Item 2 - Management Non-GAAP Reconciliation Table; Note 9 - Restructuring & Workforce Optimization Charges"
+      },
+      {
+        "item_name": "Amortization of Capitalized Internal-Use Software",
+        "amount_millions": 4.5,
+        "treatment": "EXCLUDED",
+        "rationale": "Excluded from Non-GAAP add-backs under House rules to prevent artificial margin inflation relative to peers that expense R&D immediately ($0 EBIT bridge impact).",
+        "filing_citation": "10-Q Item 2 - Management Non-GAAP Reconciliation Table; Note 5 - Capitalized Internal-Use Software (ASC 350-40) & Gross Margin Mix"
+      },
+      {
+        "item_name": "ASC 350-40 Capitalized Internal-Use Software Net Expensing ($8.0M Additions less $4.5M Amortization)",
+        "amount_millions": -3.5,
+        "treatment": "ADDED_BACK",
+        "rationale": "Mandatory ASC 350-40 normalization expenses $8.0M of capitalized internal-use software additions as recurring R&D OpEx while reversing the $4.5M GAAP amortization already in Operating Income to avoid double-counting, yielding a -$3.5M net pre-tax EBIT adjustment.",
+        "filing_citation": "10-Q Item 1 - Selected Operating, Balance Sheet & Cash Flow Metrics; Note 5 - Capitalized Internal-Use Software (ASC 350-40) & Gross Margin Mix"
+      }
+    ],
+    "accounting_red_flags": [
+      "Stock-based compensation surged +54.2% YoY to $55.5M (18.5% of revenue vs. 14.4% in Q3 2025), driving 5.1% YoY diluted share count growth while management excludes SBC to claim $84.0M Non-GAAP Operating Income and $83.0M Adjusted FCF.",
+      "Recurring 'one-time' restructuring charges: Q3 2026 ($6.0M) marks the fourth consecutive quarter of restructuring charges (Q4 2025-Q3 2026 totaling $23.1M), failing the <2/8 quarters non-recurrence threshold yet added back by management to both Non-GAAP EBIT and Adjusted FCF.",
+      "Capitalized internal-use software additions under ASC 350-40 grew +45.5% YoY to $8.0M (more than double the +20.0% revenue growth rate) while amortization was $4.5M, deferring $3.5M of ongoing R&D expense off the income statement; management also excludes the $8.0M cash outflow from Adjusted FCF.",
+      "Significant divergence between GAAP profitability and management non-GAAP claims: GAAP operating margin compressed 600 bps YoY (12.0% to 6.0%) and GAAP gross margin fell 130 bps YoY (76.4% to 75.1%) on GPU cluster provisioning, whereas management highlights a +20 bps YoY Adjusted EBITDA margin expansion to 29.2%."
+    ],
+    "extra_metrics": {
+      "revenue_millions": 300.0,
+      "prior_revenue_millions": 250.0,
+      "revenue_yoy_pct": 20.0,
+      "gaap_gross_margin_pct": 75.1,
+      "prior_gaap_gross_margin_pct": 76.4,
+      "gaap_operating_margin_pct": 6.0,
+      "house_adjusted_ebit_margin_pct": 4.83,
+      "house_fcf_margin_pct": 4.5,
+      "dso_days": 48.5,
+      "prior_dso_days": 49.1,
+      "ar_millions": 160.0,
+      "ar_yoy_pct": 18.5,
+      "unbilled_ar_millions": 9.5,
+      "unbilled_ar_yoy_pct": 18.8,
+      "rpo_millions": 854.0,
+      "rpo_yoy_pct": 22.0,
+      "deferred_revenue_millions": 435.6,
+      "deferred_revenue_yoy_pct": 21.0,
+      "ndr_pct": 118.0,
+      "ocf_millions": 82.0,
+      "capex_millions": -5.0,
+      "capitalized_software_millions": -8.0,
+      "sbc_millions": 55.5,
+      "sbc_pct_of_revenue": 18.5,
+      "diluted_share_count_yoy_pct": 5.1,
+      "management_non_gaap_operating_income": 84.0,
+      "management_adjusted_ebitda": 87.5,
+      "management_adjusted_fcf": 83.0,
+      "ebit_adjustment_delta": -3.5,
+      "total_allowed_addbacks": -3.5,
+      "total_excluded_addbacks": 66.0,
+      "dso_delta_days": -0.6,
+      "ar_vs_revenue_growth_spread_bps": -150.0
+    }
+  },
+  "transcript_analysis": {
+    "ticker": "WIDG",
+    "overall_tone_shift": "DETERIORATING",
+    "signals": [
+      {
+        "topic": "Net Dollar Retention",
+        "signal_type": "BULLISH_CONFIRMATION",
+        "quote": "On NDR, roughly 114 points came from core seat and module expansion, with the remaining 4 points from early AI Studio upgrades\u2014so core platform retention remains very durable without relying on promotional discounting.",
+        "speaker": "Maya Brooks (CEO)",
+        "analytical_implication": "Management provided specific quantitative attribution for the 118.0% NDR (up 100 bps YoY), demonstrating that core workflow expansion remains the primary growth driver without reliance on promotional discounting."
+      },
+      {
+        "topic": "Working Capital and Cash Collection",
+        "signal_type": "BULLISH_CONFIRMATION",
+        "quote": "On cash flow, GAAP Cash Flow from Operations was $82.0 million, up 22.4% YoY, with DSO improving to 48.5 days.",
+        "speaker": "Daniel Park (CFO)",
+        "analytical_implication": "Operating cash flow grew faster than revenue (22.4% vs. 20.0%) alongside improved DSO of 48.5 days, indicating solid receivables collection rather than quarter-end billing pull-forwards, though headline Adjusted FCF of 27.7% obscures SBC and capitalized software outflows."
+      },
+      {
+        "topic": "GAAP Gross Margin",
+        "signal_type": "GUIDANCE_CAVEAT",
+        "quote": "We are executing reserved-instance consolidation and model-routing optimization targeted for H1 2027, which we expect to restore utilization efficiency. That said, near-term AI workload mix could keep GAAP gross margin around the 75% level for the next one to two quarters while infrastructure scales.",
+        "speaker": "Daniel Park (CFO)",
+        "analytical_implication": "Confirms that the 130 bps YoY GAAP gross margin compression to 75.1% is not merely a one-quarter timing issue; AI inference workload mix will weigh on gross margins for at least one to two more quarters, with efficiency recovery deferred until H1 2027."
+      },
+      {
+        "topic": "Margin Dilution and Free Cash Flow Quality",
+        "signal_type": "EVASIVE_QA",
+        "quote": "Trevor, we evaluate operating leverage on Adjusted EBITDA of 29.2% and Adjusted Free Cash Flow of 27.7%, as equity grants are non-cash and necessary to compete for AI engineering talent. Similarly, our ongoing workforce optimization program is a multi-quarter effort to shift headcount toward AI product teams. We do not manage the business to an ex-SBC, ex-capitalized-software Free Cash Flow margin target.",
+        "speaker": "Daniel Park (CFO)",
+        "analytical_implication": "When challenged on SBC surging from 14.4% to 18.5% of revenue, four consecutive quarters of roughly $6 million restructuring charges, and true FCF dropping to a 4.5% margin, the CFO deflected to non-GAAP metrics and reframed recurring restructuring as an ongoing program without addressing structural dilution."
+      }
+    ],
+    "unanswered_analyst_questions": [
+      "Why shouldn't shareholders view stock-based compensation jumping to 18.5% of revenue (from 14.4% last year) and a fourth straight quarter of roughly $6 million in restructuring charges as structural margin dilution, given true free cash flow after deducting SBC and $8 million of capitalized software is a 4.5% margin?"
+    ]
+  },
+  "final_memo": {
+    "ticker": "WIDG",
+    "executive_summary": "The WIDG long thesis is BROKEN following Q3 2026 results. While core commercial demand remains healthy with 118.0% Net Dollar Retention and 22.0% YoY RPO growth (Pillar 1: INTACT), gross margins compressed 130 bps YoY to 75.1% on AI GPU infrastructure costs with recovery deferred to H1 2027 (Pillar 2: AT-RISK). Most critically, Pillar 3 (Operating Leverage & True FCF Margin) is BROKEN: House Free Cash Flow margin fell to 4.5% ($13.5M on $300.0M revenue), far below the 10% break trigger, while stock-based compensation surged 54.2% YoY to 18.5% of revenue (breaching the 15% cap and driving 5.1% YoY diluted share growth) alongside four consecutive quarters of recurring restructuring charges ($23.1M cumulative) and a 600 bps YoY collapse in GAAP operating margin to 6.0%. Management deflected analyst scrutiny on this structural dilution during the Q3 earnings call.",
+    "overall_thesis_status": "BROKEN",
+    "pillar_verdicts": [
+      {
+        "pillar_name": "Pillar 1: Durable 115%+ Net Dollar Retention (NDR)",
+        "original_assumption": "WIDG sustains Net Dollar Retention >= 115% with full quarterly disclosure and RPO growth keeping pace with or exceeding ~20% YoY revenue growth; breaks if NDR < 115%, quarterly disclosure is withdrawn, or RPO decelerates materially below revenue growth.",
+        "status": "INTACT",
+        "supporting_evidence": [
+          "Q3 2026 NDR reached 118.0% (up 100 bps YoY), comfortably exceeding the >= 115% threshold with full quarterly disclosure preserved.",
+          "RPO grew 22.0% YoY to $854.0M and Deferred Revenue rose 21.0% YoY to $435.6M, both outpacing 20.0% YoY revenue growth ($300.0M vs. $250.0M prior year).",
+          "Receivables quality supports durable demand without quarter-end pull-forwards: DSO improved 0.6 days YoY to 48.5 days, AR growth (18.5% YoY) trailed revenue growth by 150 bps, and unbilled AR ($9.5M) grew 18.8% YoY.",
+          "CEO Maya Brooks confirmed 114 points of NDR came from core seat and module expansion plus 4 points from early AI Studio upgrades without promotional discounting."
+        ],
+        "disconfirming_evidence": [
+          "Excluding the 4 percentage points from early AI Studio upgrades, core expansion NDR sits at roughly 114%, slightly below the 115% standalone threshold if AI attach rates stall.",
+          "Overall management tone shifted to DETERIORATING on the Q3 call due to margin compression and cash-flow quality pushback."
+        ],
+        "citations": [
+          "10-Q Item 1 - Selected Operating, Balance Sheet & Cash Flow Metrics (Revenue, RPO, Deferred Revenue, AR, Unbilled AR, DSO, NDR)",
+          "Q3 2026 Earnings Call Transcript - Maya Brooks (CEO) on Net Dollar Retention"
+        ]
+      },
+      {
+        "pillar_name": "Pillar 2: Gross Margin Insulation (>= 76% Target)",
+        "original_assumption": "Core pricing power and infrastructure discipline keep GAAP gross margins >= 76%; breaks if GAAP gross margin breaches < 74.5% or broad-based promotional price discounting emerges.",
+        "status": "AT-RISK",
+        "supporting_evidence": [
+          "Q3 2026 GAAP gross margin of 75.1% remains 60 bps above the 74.5% hard quantitative break trigger.",
+          "CEO Maya Brooks explicitly stated retention durability was achieved without relying on promotional discounting."
+        ],
+        "disconfirming_evidence": [
+          "GAAP gross margin fell 130 bps YoY from 76.4% in Q3 2025 to 75.1% in Q3 2026 on GPU cluster provisioning, missing the >= 76% thesis target.",
+          "CFO Daniel Park issued a guidance caveat that near-term AI inference workload mix will keep GAAP gross margins around 75% for the next one to two quarters, leaving minimal buffer above the 74.5% break trigger.",
+          "Infrastructure utilization recovery via reserved-instance consolidation and model-routing optimization is deferred until H1 2027."
+        ],
+        "citations": [
+          "10-Q Item 1 - Selected Operating, Balance Sheet & Cash Flow Metrics (GAAP Gross Margin)",
+          "10-Q Item 2 / Note 5 - Capitalized Internal-Use Software (ASC 350-40) & Gross Margin Mix",
+          "Q3 2026 Earnings Call Transcript - Daniel Park (CFO) on GAAP Gross Margin",
+          "Q3 2026 Earnings Call Transcript - Maya Brooks (CEO) on Net Dollar Retention"
+        ]
+      },
+      {
+        "pillar_name": "Pillar 3: Operating Leverage & True FCF Margin (> 20% ex-SBC)",
+        "original_assumption": "Revenue scaling expands true House FCF margins (ex-SBC, capex, and capitalized software) above 20% while keeping SBC below 15% of revenue; breaks if House FCF margin falls < 10% or SBC exceeds 15% of revenue alongside recurring restructuring masking cash-flow dilution.",
+        "status": "BROKEN",
+        "supporting_evidence": [
+          "GAAP Cash Flow from Operations grew 22.4% YoY to $82.0M alongside improved DSO of 48.5 days.",
+          "Management highlights headline Non-GAAP Operating Income of $84.0M, Adjusted EBITDA of $87.5M (29.2% margin, +20 bps YoY), and Adjusted FCF of $83.0M (27.7% margin)."
+        ],
+        "disconfirming_evidence": [
+          "True House Free Cash Flow collapsed to $13.5M (4.5% margin after deducting $55.5M SBC, $5.0M capex, and $8.0M capitalized software from $82.0M OCF), severely breaching the < 10% break trigger and missing the > 20% thesis target by 1,550 bps.",
+          "Stock-based compensation surged 54.2% YoY to $55.5M, jumping from 14.4% to 18.5% of revenue and breaching the > 15% break trigger while driving 5.1% YoY diluted share count expansion.",
+          "Restructuring charges of $6.0M in Q3 2026 mark the fourth consecutive quarter of restructuring (Q4 2025: $5.2M, Q1 2026: $5.8M, Q2 2026: $6.1M, Q3 2026: $6.0M; $23.1M total), failing the < 2 of 8 quarters non-recurrence rule yet excluded by management from Non-GAAP EBIT and Adjusted FCF.",
+          "Capitalized internal-use software additions under ASC 350-40 jumped 45.5% YoY to $8.0M (more than double revenue growth) vs. $4.5M amortization, deferring $3.5M of R&D OpEx and driving House Adjusted EBIT down to $14.5M (4.83% margin) vs. GAAP Operating Income of $18.0M (6.0% margin, down 600 bps YoY from 12.0%).",
+          "In an evasive Q&A response, CFO Daniel Park deflected analyst questions on SBC dilution, four quarters of restructuring, and the 4.5% true FCF margin, stating management does not manage the business to an ex-SBC, ex-capitalized-software FCF margin target."
+        ],
+        "citations": [
+          "10-Q Item 2 - Management Non-GAAP Reconciliation Table",
+          "Note 7 - Stock-Based Compensation",
+          "Note 9 - Restructuring & Workforce Optimization Charges",
+          "Note 5 - Capitalized Internal-Use Software (ASC 350-40) & Gross Margin Mix",
+          "Q3 2026 Earnings Call Transcript - Daniel Park (CFO) Evasive Q&A on Margin Dilution and Free Cash Flow Quality"
+        ]
+      }
+    ],
+    "key_financial_takeaways": [
+      "House Free Cash Flow is $13.5M (4.5% margin) versus management Adjusted FCF of $83.0M (27.7% margin), a $69.5M (2,320 bps) gap driven by deducting real economic SBC ($55.5M), capex ($5.0M), and capitalized software additions ($8.0M) plus recurring cash restructuring.",
+      "House Adjusted EBIT is $14.5M (4.83% margin), sitting $3.5M below GAAP Operating Income ($18.0M, 6.0% margin) due to mandatory ASC 350-40 net expensing of $8.0M capitalized software additions less $4.5M amortization, and $69.5M below management Non-GAAP Operating Income ($84.0M) after disallowing $66.0M of SBC, restructuring, and software amortization add-backs.",
+      "GAAP operating margin compressed 600 bps YoY (from 12.0% to 6.0%) and GAAP gross margin declined 130 bps YoY (from 76.4% to 75.1%), masked by management emphasizing a +20 bps YoY Adjusted EBITDA margin expansion to 29.2%.",
+      "SBC rose 54.2% YoY to 18.5% of revenue and diluted shares grew 5.1% YoY, while four straight quarters of restructuring ($23.1M cumulative) indicate ongoing AI talent-shifting costs rather than one-time items.",
+      "Working capital and top-line backlog metrics remain clean: DSO improved to 48.5 days (-0.6 days YoY), AR (+18.5% YoY) lagged revenue (+20.0% YoY), RPO grew 22.0% YoY to $854.0M, and OCF grew 22.4% YoY to $82.0M."
+    ],
+    "recommended_follow_up_questions": [
+      "Given that true Free Cash Flow after SBC ($55.5M) and capitalized software ($8.0M) is a 4.5% margin and diluted share count grew 5.1% YoY, what concrete milestones or timeline will bring SBC back below 15% of revenue and curb structural equity dilution?",
+      "After four consecutive quarters of roughly $6.0M in restructuring charges ($23.1M cumulative), when will the workforce optimization program conclude, and why should investors not treat these ongoing headcount-reallocation expenses as permanent operating costs?",
+      "What specific unit-economics and GPU utilization assumptions underpin the expectation that reserved-instance consolidation and model-routing optimization will restore GAAP gross margins above 76% in H1 2027 rather than stabilizing permanently at or below 75%?",
+      "Why did ASC 350-40 capitalized internal-use software additions accelerate 45.5% YoY to $8.0M (more than double the 20.0% revenue growth rate), and how much of AI Studio engineering spend is being capitalized versus expensed in R&D?",
+      "Can management disaggregate how much of the 4 percentage points of AI Studio NDR uplift represents durable multi-year contracted commitments versus promotional or pilot usage that could pressure gross margins as inference scales?"
+    ]
+  },
+  "errors": []
+}

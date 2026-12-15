@@ -57,7 +57,7 @@ def test_get_skill_prompt_returns_body_and_rejects_unknown() -> None:
 
     thesis_prompt = get_skill_prompt("thesis-pressure-test")
     assert "INTACT" in thesis_prompt
-    assert "WEAKENING" in thesis_prompt
+    assert "AT-RISK" in thesis_prompt
     assert "BROKEN" in thesis_prompt
 
     with pytest.raises(KeyError, match="Unknown skill"):

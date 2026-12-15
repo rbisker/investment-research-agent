@@ -19,6 +19,7 @@ from research_agent.schemas import (
     NormalizedFinancials,
     ResearchState,
     TranscriptAnalysis,
+    derive_overall_thesis_status,
 )
 from research_agent.skill_loader import get_skill_prompt
 from research_agent.tools import (
@@ -280,6 +281,14 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             )
             client = _resolve_llm(llm)
             memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
+            if memo.pillar_verdicts:
+                memo = memo.model_copy(
+                    update={
+                        "overall_thesis_status": derive_overall_thesis_status(
+                            memo.pillar_verdicts
+                        )
+                    }
+                )
             return {
                 "thesis_text": thesis_text,
                 "final_memo": memo,

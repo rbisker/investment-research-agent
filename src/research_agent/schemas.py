@@ -3,9 +3,31 @@
 from __future__ import annotations
 
 import operator
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+ThesisStatus = Literal["INTACT", "AT-RISK", "BROKEN"]
+
+
+def derive_overall_thesis_status(
+    pillar_verdicts: Sequence[ThesisPillarVerdict],
+) -> ThesisStatus:
+    """Deterministically roll up ``overall_thesis_status`` from pillar verdicts.
+
+    - ``BROKEN`` if any pillar is ``BROKEN``.
+    - ``AT-RISK`` if no pillar is ``BROKEN`` and at least one is ``AT-RISK``.
+    - ``INTACT`` only when all pillars are ``INTACT``.
+    """
+    if not pillar_verdicts:
+        raise ValueError("pillar_verdicts must contain at least one ThesisPillarVerdict.")
+    statuses = {verdict.status for verdict in pillar_verdicts}
+    if "BROKEN" in statuses:
+        return "BROKEN"
+    if "AT-RISK" in statuses:
+        return "AT-RISK"
+    return "INTACT"
 
 
 class AdjustmentLineItem(BaseModel):
@@ -145,13 +167,14 @@ class ThesisPillarVerdict(BaseModel):
         ...,
         description="Core falsifiable assumption underlying this thesis pillar.",
     )
-    status: Literal["INTACT", "AT-RISK", "BROKEN"] = Field(
+    status: ThesisStatus = Field(
         ...,
-        description=
-        "INTACT: assumption holds with no break triggers met. "
-        "AT-RISK: early negative trends or disclosure opacity, but hard quantitative "
-        "break thresholds are not yet breached. "
-        "BROKEN: an explicit quantitative or qualitative break trigger is directly breached.".",
+        description=(
+            "INTACT: assumption holds with no break triggers met. "
+            "AT-RISK: early negative trends or disclosure opacity, but hard quantitative "
+            "break thresholds are not yet breached. "
+            "BROKEN: an explicit quantitative or qualitative break trigger is directly breached."
+        ),
     )
     supporting_evidence: list[str] = Field(
         ...,
@@ -177,9 +200,13 @@ class InvestmentMemo(BaseModel):
         ...,
         description="Concise investment committee summary of findings and thesis durability.",
     )
-    overall_thesis_status: Literal["INTACT", "NEEDS_REVIEW", "BROKEN"] = Field(
+    overall_thesis_status: ThesisStatus = Field(
         ...,
-        description="Aggregate verdict across all thesis pillars.",
+        description=(
+            "Aggregate verdict across all thesis pillars using deterministic roll-up: "
+            "'BROKEN' if any pillar is BROKEN, 'AT-RISK' if no pillar is BROKEN and at "
+            "least one is AT-RISK, and 'INTACT' only when all pillars are INTACT."
+        ),
     )
     pillar_verdicts: list[ThesisPillarVerdict] = Field(
         ...,
@@ -193,6 +220,13 @@ class InvestmentMemo(BaseModel):
         ...,
         description="Targeted diligence questions for management or follow-up primary research.",
     )
+
+    @model_validator(mode="after")
+    def _enforce_overall_thesis_rollup(self) -> InvestmentMemo:
+        """Enforce deterministic roll-up of ``overall_thesis_status`` from pillars."""
+        if self.pillar_verdicts:
+            self.overall_thesis_status = derive_overall_thesis_status(self.pillar_verdicts)
+        return self
 
 
 class ResearchState(TypedDict):

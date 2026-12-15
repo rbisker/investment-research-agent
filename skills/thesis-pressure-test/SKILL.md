@@ -20,11 +20,11 @@ Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnin
    - Pair quantitative deterioration (e.g., rising DSO, recurring restructuring, SBC drag) with qualitative signals (e.g., `EVASIVE_QA`, `HEDGING_LANGUAGE` on NDR or pricing).
 
 3. **Grade Each Pillar Rigorously**
-   - `INTACT`: Primary-source quantitative KPIs and management commentary confirm the original assumption with no material contradictions.
-   - `WEAKENING`: Leading indicators, disclosure evasiveness, or margin/working-capital headwinds show meaningful drift away from the assumption, even if headline metrics appear resilient.
-   - `BROKEN`: Normalized financials or transcript disclosures directly falsify the pillar's core quantitative or structural premise.
+   - `INTACT`: Primary-source quantitative KPIs and management commentary confirm the original assumption with no material contradictions or break triggers met.
+   - `AT-RISK`: Leading indicators, early negative margin/working-capital trends, or disclosure opacity show meaningful drift toward a break trigger, but hard quantitative break thresholds are not yet breached.
+   - `BROKEN`: Normalized financials or transcript disclosures directly breach an explicit quantitative or qualitative break trigger.
 
 4. **Strict Citation & Actionable Diligence**
    - Every `ThesisPillarVerdict` must list both `supporting_evidence` and `disconfirming_evidence`, backed by primary-source `citations` (filing footnotes, financial tables, and transcript speaker quotes).
-   - Set `overall_thesis_status` (`INTACT`, `NEEDS_REVIEW`, or `BROKEN`) consistently with pillar verdicts—if any core pillar is `BROKEN`, the overall thesis cannot be `INTACT`.
+   - Set `overall_thesis_status` (`INTACT`, `AT-RISK`, or `BROKEN`) using the deterministic roll-up rule: `BROKEN` if any pillar is `BROKEN`, `AT-RISK` if no pillar is `BROKEN` and at least one is `AT-RISK`, and `INTACT` only when all pillars are `INTACT`.
    - Conclude with concrete `recommended_follow_up_questions` targeting unresolved gaps and `unanswered_analyst_questions`.

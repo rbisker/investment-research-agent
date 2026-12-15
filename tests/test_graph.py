@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from pptx import Presentation
 from pptx.util import Inches
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from research_agent import tools
 from research_agent.compute_financials import (
@@ -30,11 +30,14 @@ from research_agent.schemas import (
     ThesisPillarVerdict,
     TranscriptAnalysis,
     TranscriptSignal,
+    derive_overall_thesis_status,
 )
 from research_agent.tools import (
     extract_document_text,
+    fetch_earnings_transcript,
     fetch_filing_excerpt,
     fetch_financial_documents,
+    fetch_investment_thesis,
     fetch_ir_presentation,
     fetch_press_release,
     load_financial_documents,
@@ -608,3 +611,198 @@ def test_graph_records_readable_error_without_crashing() -> None:
     assert len(final_state["errors"]) == 1
     assert "transcript_analysis_node failed" in final_state["errors"][0]
     assert "Simulated transcript LLM outage" in final_state["errors"][0]
+
+
+# ---------------------------------------------------------------------------
+# 4. Thesis Status ("AT-RISK"), Roll-Up Rules & WIDG Mixed Fixture Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_verdict(pillar_name: str, status: str) -> ThesisPillarVerdict:
+    return ThesisPillarVerdict(
+        pillar_name=pillar_name,
+        original_assumption=f"Assumption for {pillar_name}",
+        status=status,  # type: ignore[arg-type]
+        supporting_evidence=["Supporting observation"],
+        disconfirming_evidence=["Disconfirming observation"],
+        citations=["10-Q Item 1"],
+    )
+
+
+def test_thesis_status_at_risk_validation_and_overall_rollup_rule() -> None:
+    at_risk_verdict = _make_verdict("Gross Margin Insulation", "AT-RISK")
+    assert at_risk_verdict.status == "AT-RISK"
+
+    with pytest.raises(ValidationError):
+        _make_verdict("Invalid Status Pillar", "WEAKENING")
+
+    with pytest.raises(ValidationError):
+        InvestmentMemo(
+            ticker="WIDG",
+            executive_summary="Invalid literal test",
+            overall_thesis_status="NEEDS_REVIEW",  # type: ignore[arg-type]
+            pillar_verdicts=[at_risk_verdict],
+            key_financial_takeaways=["Takeaway"],
+            recommended_follow_up_questions=["Question"],
+        )
+
+    intact_verdict = _make_verdict("Durable 115%+ NDR", "INTACT")
+    broken_verdict = _make_verdict("Operating Leverage & True FCF", "BROKEN")
+
+    assert derive_overall_thesis_status([intact_verdict, at_risk_verdict, broken_verdict]) == "BROKEN"
+    assert derive_overall_thesis_status([intact_verdict, at_risk_verdict]) == "AT-RISK"
+    assert derive_overall_thesis_status([intact_verdict]) == "INTACT"
+
+    # InvestmentMemo validator deterministically enforces roll-up even if initial literal drifts
+    mixed_broken_memo = InvestmentMemo(
+        ticker="WIDG",
+        executive_summary="Mixed outcomes with Pillar 3 broken.",
+        overall_thesis_status="INTACT",
+        pillar_verdicts=[intact_verdict, at_risk_verdict, broken_verdict],
+        key_financial_takeaways=["House FCF margin is 4.5%."],
+        recommended_follow_up_questions=["When will SBC fall below 15%?"],
+    )
+    assert mixed_broken_memo.overall_thesis_status == "BROKEN"
+
+    mixed_at_risk_memo = InvestmentMemo(
+        ticker="WIDG",
+        executive_summary="No broken pillars, one AT-RISK pillar.",
+        overall_thesis_status="INTACT",
+        pillar_verdicts=[intact_verdict, at_risk_verdict],
+        key_financial_takeaways=["GAAP GM compressed to 75.1%."],
+        recommended_follow_up_questions=["Will H1 2027 GPU optimization restore 76% GM?"],
+    )
+    assert mixed_at_risk_memo.overall_thesis_status == "AT-RISK"
+
+
+def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
+    filing = fetch_filing_excerpt.invoke({"ticker": "WIDG"})
+    transcript = fetch_earnings_transcript.invoke({"ticker": "widg"})
+    thesis = fetch_investment_thesis.invoke({"ticker": "WIDG"})
+    combined = fetch_financial_documents.invoke({"ticker": "WIDG"})
+
+    assert "Widget Cloud Co." in filing
+    assert "75.1%" in filing
+    assert "18.5%" in filing
+    assert "118.0%" in transcript
+    assert "Hannah Kim" in transcript
+    assert "Pillar 1: Durable 115%+ Net Dollar Retention" in thesis
+    assert "Pillar 2: Gross Margin Insulation" in thesis
+    assert "Pillar 3: Operating Leverage" in thesis
+    assert "[INFO]" in combined  # Optional press release / IR deck absent
+
+    widg_financials = NormalizedFinancials(
+        ticker="WIDG",
+        period="Q3 2026",
+        gaap_operating_income=18.0,
+        house_adjusted_ebit=18.0,
+        house_free_cash_flow=13.5,
+        adjustments=[
+            AdjustmentLineItem(
+                item_name="Stock-Based Compensation",
+                amount_millions=55.5,
+                treatment="DEDUCTED_AS_REAL_COST",
+                rationale="SBC is 18.5% of revenue and a real economic expense.",
+                filing_citation="10-Q Note 7",
+            ),
+            AdjustmentLineItem(
+                item_name="Restructuring & Workforce Optimization Charges",
+                amount_millions=6.0,
+                treatment="EXCLUDED",
+                rationale="4th consecutive quarter of restructuring (>= 2 of past 8 quarters).",
+                filing_citation="10-Q Note 9",
+            ),
+            AdjustmentLineItem(
+                item_name="Amortization of Capitalized Internal-Use Software",
+                amount_millions=4.5,
+                treatment="EXCLUDED",
+                rationale="Excluded under ASC 350-40 normalization.",
+                filing_citation="10-Q Note 5",
+            ),
+        ],
+        accounting_red_flags=[
+            "SBC surged to 18.5% of revenue ($55.5M), breaching 15% threshold.",
+            "Restructuring recorded in 4 consecutive quarters ($6.0M in Q3 2026).",
+        ],
+        extra_metrics={
+            "revenue_millions": 300.0,
+            "ndr_pct": 118.0,
+            "rpo_yoy_pct": 22.0,
+            "revenue_yoy_pct": 20.0,
+            "gaap_gross_margin_pct": 75.1,
+            "dso_days": 48.5,
+            "prior_dso_days": 49.1,
+            "ocf_millions": 82.0,
+            "capex_millions": -5.0,
+            "capitalized_software_millions": -8.0,
+            "sbc_millions": 55.5,
+        },
+    )
+
+    widg_transcript = TranscriptAnalysis(
+        ticker="WIDG",
+        overall_tone_shift="STABLE",
+        signals=[
+            TranscriptSignal(
+                topic="Net Dollar Retention",
+                signal_type="BULLISH_CONFIRMATION",
+                quote="driving Net Dollar Retention of 118.0%, up 100 basis points from 117.0% a year ago",
+                speaker="Maya Brooks (CEO)",
+                analytical_implication="Confirms durable 115%+ NDR with transparent disclosure.",
+            ),
+            TranscriptSignal(
+                topic="GAAP Gross Margin",
+                signal_type="HEDGING_LANGUAGE",
+                quote="near-term AI workload mix could keep GAAP gross margin around the 75% level",
+                speaker="Daniel Park (CFO)",
+                analytical_implication="Approaching 74.5% break trigger though pricing remains firm.",
+            ),
+        ],
+        unanswered_analyst_questions=[],
+    )
+
+    widg_memo = InvestmentMemo(
+        ticker="WIDG",
+        executive_summary="Pillar 1 intact, Pillar 2 at risk, Pillar 3 broken on SBC/FCF.",
+        overall_thesis_status="AT-RISK",  # Should roll up deterministically to BROKEN
+        pillar_verdicts=[
+            _make_verdict("Durable 115%+ NDR", "INTACT"),
+            _make_verdict("Gross Margin Insulation", "AT-RISK"),
+            _make_verdict("Operating Leverage & True FCF Margin", "BROKEN"),
+        ],
+        key_financial_takeaways=[
+            "House FCF is $13.5M (4.5% margin) vs management Adjusted FCF of $83.0M (27.7%).",
+            "SBC reached 18.5% of revenue ($55.5M).",
+        ],
+        recommended_follow_up_questions=[
+            "Provide timeline for H1 2027 GPU utilization normalization.",
+        ],
+    )
+
+    mock_llm = _MockResearchLLM(
+        financials=widg_financials,
+        transcript=widg_transcript,
+        memo=widg_memo,
+    )
+    final_state = run_research(
+        "WIDG",
+        financial_overrides={
+            "ocf_millions": 82.0,
+            "capex_millions": -5.0,
+            "capitalized_software_millions": -8.0,
+            "sbc_millions": 55.5,
+        },
+        llm=mock_llm,
+    )
+
+    assert final_state["errors"] == []
+    assert final_state["financials"] is not None
+    assert final_state["financials"].house_adjusted_ebit == 18.0
+    assert final_state["financials"].house_free_cash_flow == 13.5
+    assert final_state["financials"].extra_metrics["house_fcf_margin_pct"] == 4.5
+    assert final_state["financials"].extra_metrics["sbc_pct_of_revenue"] == 18.5
+    assert final_state["financials"].extra_metrics["dso_delta_days"] == -0.6
+    assert final_state["final_memo"] is not None
+    statuses = [v.status for v in final_state["final_memo"].pillar_verdicts]
+    assert statuses == ["INTACT", "AT-RISK", "BROKEN"]
+    assert final_state["final_memo"].overall_thesis_status == "BROKEN"

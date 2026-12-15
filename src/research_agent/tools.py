@@ -41,6 +41,7 @@ _IR_PRESENTATION_GLOBS: tuple[str, ...] = (
 
 _TICKER_DIRECTORY_ALIASES: dict[str, str] = {
     "ACME": "acme_corp",
+    "WIDG": "widget_co",
 }
 
 
