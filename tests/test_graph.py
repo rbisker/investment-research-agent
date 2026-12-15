@@ -1,0 +1,545 @@
+"""Unit and offline graph tests for Phase 2 multi-source tools, compute layer, and LangGraph."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pptx import Presentation
+from pptx.util import Inches
+from pydantic import BaseModel
+
+from research_agent import tools
+from research_agent.compute_financials import (
+    apply_financial_overrides,
+    compute_derived_metrics,
+    compute_financials_node,
+    enforce_house_addback_rules,
+    override_adjustment_item,
+    reclassify_adjustment,
+    recompute_house_adjusted_ebit,
+    recompute_house_free_cash_flow,
+)
+from research_agent.graph import build_research_graph, run_research
+from research_agent.schemas import (
+    AdjustmentLineItem,
+    InvestmentMemo,
+    NormalizedFinancials,
+    ResearchState,
+    ThesisPillarVerdict,
+    TranscriptAnalysis,
+    TranscriptSignal,
+)
+from research_agent.tools import (
+    extract_document_text,
+    fetch_filing_excerpt,
+    fetch_financial_documents,
+    fetch_ir_presentation,
+    fetch_press_release,
+    load_financial_documents,
+)
+
+
+def _pdf_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _create_test_pdf(path: Path, pages_text: list[str]) -> None:
+    """Create a minimal valid multi-page PDF without external PDF-writing dependencies."""
+    objects: list[bytes] = []
+    # 1: Catalog, 2: Pages, 3: Font
+    page_obj_nums = [4 + i * 2 for i in range(len(pages_text))]
+    kids_str = " ".join(f"{num} 0 R" for num in page_obj_nums)
+
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objects.append(
+        f"<< /Type /Pages /Kids [{kids_str}] /Count {len(pages_text)} >>".encode("ascii")
+    )
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    for idx, text in enumerate(pages_text):
+        page_num = 4 + idx * 2
+        content_num = page_num + 1
+        stream_body = f"BT /F1 12 Tf 72 720 Td ({_pdf_escape(text)}) Tj ET".encode("latin-1")
+        page_obj = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_num} 0 R >>"
+        ).encode("ascii")
+        content_obj = (
+            f"<< /Length {len(stream_body)} >>\nstream\n".encode("ascii")
+            + stream_body
+            + b"\nendstream"
+        )
+        objects.append(page_obj)
+        objects.append(content_obj)
+
+    pdf_parts = [b"%PDF-1.4\n"]
+    offsets = [0]
+    for obj_id, obj_bytes in enumerate(objects, start=1):
+        offsets.append(sum(len(p) for p in pdf_parts))
+        pdf_parts.append(f"{obj_id} 0 obj\n".encode("ascii") + obj_bytes + b"\nendobj\n")
+
+    xref_offset = sum(len(p) for p in pdf_parts)
+    xref_lines = [f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii")]
+    for offset in offsets[1:]:
+        xref_lines.append(f"{offset:010d} 00000 n \n".encode("ascii"))
+
+    trailer = (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n"
+    ).encode("ascii")
+
+    path.write_bytes(b"".join(pdf_parts + xref_lines + [trailer]))
+
+
+def _create_test_pptx(path: Path) -> None:
+    """Create a 2-slide PPTX deck with text, a table, and speaker notes."""
+    prs = Presentation()
+    blank_layout = prs.slide_layouts[1]
+
+    slide1 = prs.slides.add_slide(blank_layout)
+    slide1.shapes.title.text = "Q3 2026 Financial Highlights"
+    slide1.placeholders[1].text = "Revenue reached $236.0M (+18.0% YoY)"
+    slide1.notes_slide.notes_text_frame.text = "CEO note: emphasize enterprise demand."
+
+    slide2 = prs.slides.add_slide(prs.slide_layouts[5])
+    slide2.shapes.title.text = "Non-GAAP Bridge"
+    table = slide2.shapes.add_table(2, 2, Inches(1), Inches(2), Inches(6), Inches(1.5)).table
+    table.cell(0, 0).text = "Metric"
+    table.cell(0, 1).text = "Q3 2026"
+    table.cell(1, 0).text = "Adjusted EBITDA"
+    table.cell(1, 1).text = "$68.0M"
+    slide2.notes_slide.notes_text_frame.text = "CFO note: bridge excludes $42.0M SBC."
+
+    prs.save(str(path))
+
+
+def _sample_financials(
+    *,
+    sbc_treatment: str = "DEDUCTED_AS_REAL_COST",
+    restructuring_treatment: str = "EXCLUDED",
+    house_ebit: float = 10.5,
+) -> NormalizedFinancials:
+    return NormalizedFinancials(
+        ticker="ACME",
+        period="Q3 2026",
+        gaap_operating_income=10.5,
+        house_adjusted_ebit=house_ebit,
+        house_free_cash_flow=-3.0,
+        adjustments=[
+            AdjustmentLineItem(
+                item_name="Stock-Based Compensation",
+                amount_millions=42.0,
+                treatment=sbc_treatment,  # type: ignore[arg-type]
+                rationale="SBC is a recurring real economic expense.",
+                filing_citation="10-Q Note 7",
+            ),
+            AdjustmentLineItem(
+                item_name="Restructuring & Transformation Charges",
+                amount_millions=8.0,
+                treatment=restructuring_treatment,  # type: ignore[arg-type]
+                rationale="5th consecutive quarter of restructuring.",
+                filing_citation="10-Q Note 9",
+            ),
+            AdjustmentLineItem(
+                item_name="Amortization of Capitalized Internal-Use Software",
+                amount_millions=4.5,
+                treatment="EXCLUDED",
+                rationale="Excluded under ASC 350-40 normalization.",
+                filing_citation="10-Q Note 5",
+            ),
+        ],
+        accounting_red_flags=["DSO expanded from 55.5 to 63.0 days"],
+        extra_metrics={"revenue_millions": 236.0, "dso_days": 63.0, "prior_dso_days": 55.5},
+    )
+
+
+def _sample_transcript_analysis() -> TranscriptAnalysis:
+    return TranscriptAnalysis(
+        ticker="ACME",
+        overall_tone_shift="DETERIORATING",
+        signals=[
+            TranscriptSignal(
+                topic="Net Dollar Retention",
+                signal_type="EVASIVE_QA",
+                quote="we aren't breaking out exact NDR quarterly going forward",
+                speaker="Elena Vance (CEO)",
+                analytical_implication="Signals NDR slipped below 115%.",
+            )
+        ],
+        unanswered_analyst_questions=["What was exact Q3 2026 NDR?"],
+    )
+
+
+def _sample_memo() -> InvestmentMemo:
+    return InvestmentMemo(
+        ticker="ACME",
+        executive_summary="Thesis pillars are breaking under normalized scrutiny.",
+        overall_thesis_status="BROKEN",
+        pillar_verdicts=[
+            ThesisPillarVerdict(
+                pillar_name="Durable 115%+ NDR",
+                original_assumption="NDR >= 115%",
+                status="BROKEN",
+                supporting_evidence=["Revenue grew +18.0% YoY"],
+                disconfirming_evidence=["NDR disclosure withdrawn in Q&A"],
+                citations=["Q3 2026 Transcript Q&A"],
+            )
+        ],
+        key_financial_takeaways=["House adjusted EBIT is $10.5M vs management $65.0M."],
+        recommended_follow_up_questions=["Provide exact Q3 2026 NDR."],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Deterministic Compute Layer Tests
+# ---------------------------------------------------------------------------
+
+
+def test_recompute_ebit_and_fcf_exact_decimal_behavior() -> None:
+    adjustments = [
+        AdjustmentLineItem(
+            item_name="One-time litigation settlement",
+            amount_millions=0.2,
+            treatment="ADDED_BACK",
+            rationale="Truly non-recurring legal item.",
+            filing_citation="10-Q Note 12",
+        ),
+        AdjustmentLineItem(
+            item_name="Stock-Based Compensation",
+            amount_millions=15.0,
+            treatment="DEDUCTED_AS_REAL_COST",
+            rationale="Real cost.",
+            filing_citation="10-Q Note 7",
+        ),
+    ]
+    # Classic float trap: 0.1 + 0.2 == 0.30000000000000004 in naive float math
+    ebit = recompute_house_adjusted_ebit(0.1, adjustments)
+    assert ebit == 0.3
+    assert repr(ebit) == "0.3"
+
+    fcf = recompute_house_free_cash_flow(
+        operating_cash_flow=52.0,
+        capex=-4.0,
+        sbc=42.0,
+        capitalized_software=-9.0,
+    )
+    assert fcf == -3.0
+
+
+def test_enforce_house_rules_and_override_manipulation() -> None:
+    bad_llm_financials = _sample_financials(
+        sbc_treatment="ADDED_BACK",
+        house_ebit=52.5,  # Wrongly added back $42M SBC
+    )
+    cleaned, rule_audit = enforce_house_addback_rules(bad_llm_financials.adjustments)
+    assert cleaned[0].treatment == "DEDUCTED_AS_REAL_COST"
+    assert any("House rule enforced" in msg for msg in rule_audit)
+
+    # Direct override & reclassification helpers
+    overridden, audit1 = override_adjustment_item(
+        cleaned,
+        "Restructuring & Transformation Charges",
+        amount_millions=8.25,
+        treatment="ADDED_BACK",
+    )
+    assert overridden[1].amount_millions == 8.25
+    assert overridden[1].treatment == "ADDED_BACK"
+    assert "[Programmatic Override:" in overridden[1].rationale
+    assert len(audit1) == 1
+
+    reclassified, audit2 = reclassify_adjustment(
+        overridden,
+        "Restructuring & Transformation Charges",
+        "EXCLUDED",
+    )
+    assert reclassified[1].treatment == "EXCLUDED"
+    assert len(audit2) == 1
+
+    with pytest.raises(KeyError):
+        override_adjustment_item(cleaned, "Nonexistent Line Item", amount_millions=1.0)
+
+
+def test_apply_financial_overrides_and_derived_metrics() -> None:
+    base = _sample_financials(house_ebit=99.9)  # Stale/incorrect LLM math
+    updated, audit_trail = apply_financial_overrides(
+        base,
+        overrides={
+            "adjustment_overrides": {
+                "Restructuring & Transformation Charges": {
+                    "treatment": "ADDED_BACK",
+                    "amount_millions": 8.0,
+                }
+            },
+            "add_adjustments": [
+                {
+                    "item_name": "One-time Patent Settlement",
+                    "amount_millions": 1.5,
+                    "treatment": "ADDED_BACK",
+                }
+            ],
+            "ar_yoy_pct": 34.0,
+            "revenue_yoy_pct": 18.0,
+        },
+    )
+
+    # 10.5 GAAP + 8.0 Restructuring + 1.5 Settlement = 20.0
+    assert updated.house_adjusted_ebit == 20.0
+    assert updated.extra_metrics["sbc_millions"] == 42.0
+    assert updated.extra_metrics["sbc_pct_of_revenue"] == 17.8
+    assert updated.extra_metrics["dso_delta_days"] == 7.5
+    assert updated.extra_metrics["ar_vs_revenue_growth_spread_bps"] == 1600.0
+    assert updated.extra_metrics["ebit_adjustment_delta"] == 9.5
+    assert any("Recomputed house_adjusted_ebit" in msg for msg in audit_trail)
+    assert any(flag.startswith("[Audit]") for flag in updated.accounting_red_flags)
+
+
+def test_compute_financials_node_handles_overrides_and_none_state() -> None:
+    missing_result = compute_financials_node(
+        {
+            "ticker": "ACME",
+            "thesis_text": "",
+            "financials": None,
+            "transcript_analysis": None,
+            "final_memo": None,
+            "errors": [],
+        }
+    )
+    assert len(missing_result["errors"]) == 1
+    assert "skipped" in missing_result["errors"][0]
+
+    # Verify compute_financials_node fixes bad LLM EBIT and applies overrides
+    llm_financials = _sample_financials(sbc_treatment="ADDED_BACK", house_ebit=52.5)
+    state: ResearchState = {
+        "ticker": "ACME",
+        "thesis_text": "",
+        "financial_overrides": {"adjustment_overrides": {"Restructuring": "ADDED_BACK"}},
+        "financials": llm_financials,
+        "transcript_analysis": None,
+        "final_memo": None,
+        "errors": [],
+    }
+    node_output = compute_financials_node(state)
+    finalized: NormalizedFinancials = node_output["financials"]
+    # SBC coerced to DEDUCTED_AS_REAL_COST, Restructuring overridden to ADDED_BACK => 10.5 + 8.0
+    assert finalized.house_adjusted_ebit == 18.5
+    assert finalized.adjustments[0].treatment == "DEDUCTED_AS_REAL_COST"
+    assert compute_derived_metrics(finalized)["total_allowed_addbacks"] == 8.0
+
+
+# ---------------------------------------------------------------------------
+# 2. Multi-Format & Multi-Source Tools Tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_md_pdf_and_pptx_formats(tmp_path: Path) -> None:
+    md_path = tmp_path / "10q_excerpt.md"
+    md_path.write_text("# 10-Q Excerpt\nRevenue $236.0M", encoding="utf-8")
+    assert "Revenue $236.0M" in extract_document_text(md_path)
+
+    pdf_path = tmp_path / "press_release.pdf"
+    _create_test_pdf(
+        pdf_path,
+        [
+            "ACME Q3 2026 Press Release Revenue 236M",
+            "Reconciliation Table GAAP EBIT 10.5M",
+        ],
+    )
+    pdf_text = extract_document_text(pdf_path)
+    assert "[Page 1]" in pdf_text
+    assert "ACME Q3 2026 Press Release Revenue 236M" in pdf_text
+    assert "[Page 2]" in pdf_text
+    assert "Reconciliation Table GAAP EBIT 10.5M" in pdf_text
+
+    pptx_path = tmp_path / "ir_presentation.pptx"
+    _create_test_pptx(pptx_path)
+    pptx_text = extract_document_text(pptx_path)
+    assert "[Slide 1]" in pptx_text
+    assert "Q3 2026 Financial Highlights" in pptx_text
+    assert "CEO note: emphasize enterprise demand." in pptx_text
+    assert "[Slide 2]" in pptx_text
+    assert "[Table]" in pptx_text
+    assert "Adjusted EBITDA | $68.0M" in pptx_text
+    assert "[Speaker Notes]" in pptx_text
+    assert "CFO note: bridge excludes $42.0M SBC." in pptx_text
+
+
+def test_acme_optional_documents_degrade_gracefully() -> None:
+    pr_note = fetch_press_release.invoke({"ticker": "ACME"})
+    ir_note = fetch_ir_presentation.invoke({"ticker": "ACME"})
+    combined = fetch_financial_documents.invoke({"ticker": "ACME"})
+
+    assert "[INFO]" in pr_note
+    assert "[INFO]" in ir_note
+    assert "Acme Cloud Systems" in combined
+    assert "[INFO]" in combined
+
+
+def test_multi_source_loading_combines_md_pdf_and_pptx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    beta_dir = tmp_path / "beta"
+    beta_dir.mkdir()
+    (beta_dir / "10k_excerpt.md").write_text("Beta Corp 10-K Annual Filing", encoding="utf-8")
+    _create_test_pdf(beta_dir / "8k_item_2_02.pdf", ["Form 8-K Item 2.02 Release"])
+    _create_test_pptx(beta_dir / "exhibit_99_2.pptx")
+
+    loaded = load_financial_documents("BETA", fixtures_dir=tmp_path)
+    assert len(loaded["sec_filings"]) == 1
+    assert loaded["press_release"] is not None
+    assert loaded["ir_presentation"] is not None
+    assert loaded["missing_optional_notes"] == []
+    assert "Beta Corp 10-K Annual Filing" in loaded["combined_text"]
+    assert "[Page 1]" in loaded["combined_text"]
+    assert "[Slide 1]" in loaded["combined_text"]
+
+    monkeypatch.setattr(tools, "DEFAULT_FIXTURES_DIR", tmp_path)
+    assert "Beta Corp 10-K Annual Filing" in fetch_filing_excerpt.invoke({"ticker": "BETA"})
+    assert "[Page 1]" in fetch_press_release.invoke({"ticker": "BETA"})
+    assert "[Slide 2]" in fetch_ir_presentation.invoke({"ticker": "BETA"})
+
+
+# ---------------------------------------------------------------------------
+# 3. LangGraph Topology, Parallel Execution & Fallback Tests
+# ---------------------------------------------------------------------------
+
+
+class _SchemaAwareMockRunnable:
+    def __init__(self, payload: BaseModel) -> None:
+        self._payload = payload
+
+    def invoke(self, _messages: list[Any]) -> BaseModel:
+        return self._payload
+
+
+class _MockResearchLLM:
+    """Deterministic mock LLM supporting structured outputs and call tracking."""
+
+    def __init__(
+        self,
+        *,
+        financials: NormalizedFinancials | None = None,
+        transcript: TranscriptAnalysis | None = None,
+        memo: InvestmentMemo | None = None,
+        reject_strict_schema: bool = False,
+        fail_transcript: bool = False,
+        fail_all_structured_for_memo: bool = False,
+    ) -> None:
+        self.financials = financials or _sample_financials()
+        self.transcript = transcript or _sample_transcript_analysis()
+        self.memo = memo or _sample_memo()
+        self.reject_strict_schema = reject_strict_schema
+        self.fail_transcript = fail_transcript
+        self.fail_all_structured_for_memo = fail_all_structured_for_memo
+        self.calls: list[str] = []
+        self.memo_inputs: list[str] = []
+
+    def with_structured_output(self, schema: type[BaseModel], **kwargs: Any) -> Any:
+        method = kwargs.get("method")
+        if self.reject_strict_schema and method is None:
+            raise ValueError("Model rejected strict additionalProperties in json_schema.")
+
+        if schema is NormalizedFinancials:
+            self.calls.append(f"NormalizedFinancials:{method or 'default'}")
+            return _SchemaAwareMockRunnable(self.financials)
+
+        if schema is TranscriptAnalysis:
+            if self.fail_transcript:
+                raise RuntimeError("Simulated transcript LLM outage")
+            self.calls.append(f"TranscriptAnalysis:{method or 'default'}")
+            return _SchemaAwareMockRunnable(self.transcript)
+
+        if schema is InvestmentMemo:
+            if self.fail_all_structured_for_memo:
+                raise ValueError("additionalProperties unsupported for tool schema")
+            self.calls.append(f"InvestmentMemo:{method or 'default'}")
+            parent = self
+
+            class _MemoCaptureRunnable:
+                def invoke(self, messages: list[Any]) -> InvestmentMemo:
+                    parent.memo_inputs.append("\n".join(str(m.content) for m in messages))
+                    return parent.memo
+
+            return _MemoCaptureRunnable()
+
+        raise ValueError(f"Unexpected schema {schema}")
+
+    def invoke(self, messages: list[Any]) -> Any:
+        self.calls.append("raw_json_invoke")
+        self.memo_inputs.append("\n".join(str(m.content) for m in messages))
+
+        class _RawAIMessage:
+            def __init__(self, content: str) -> None:
+                self.content = content
+
+        return _RawAIMessage(f"```json\n{self.memo.model_dump_json()}\n```")
+
+
+def test_graph_topology_has_parallel_fan_out_and_barrier_fan_in() -> None:
+    compiled = build_research_graph()
+    drawable = compiled.get_graph()
+    edges = {(edge.source, edge.target) for edge in drawable.edges}
+
+    assert ("__start__", "financial_analysis_node") in edges
+    assert ("__start__", "transcript_analysis_node") in edges
+    assert ("financial_analysis_node", "compute_financials_node") in edges
+    assert ("compute_financials_node", "thesis_synthesis_node") in edges
+    assert ("transcript_analysis_node", "thesis_synthesis_node") in edges
+    assert ("thesis_synthesis_node", "__end__") in edges
+
+
+def test_run_research_acme_parallel_compute_and_single_fan_in() -> None:
+    # LLM intentionally emits wrong house_adjusted_ebit (52.5) & SBC as ADDED_BACK;
+    # compute_financials_node must fix it before thesis_synthesis_node runs.
+    mock_llm = _MockResearchLLM(
+        financials=_sample_financials(sbc_treatment="ADDED_BACK", house_ebit=52.5),
+    )
+
+    final_state = run_research(
+        "ACME",
+        financial_overrides={"adjustment_overrides": {"Restructuring": "ADDED_BACK"}},
+        llm=mock_llm,
+    )
+
+    assert final_state["errors"] == []
+    assert final_state["financials"] is not None
+    assert final_state["financials"].house_adjusted_ebit == 18.5
+    assert final_state["transcript_analysis"] is not None
+    assert final_state["final_memo"] is not None
+    assert "Pillar 1" in final_state["thesis_text"]
+
+    # Confirm thesis_synthesis_node ran exactly once after compute_financials_node
+    memo_calls = [c for c in mock_llm.calls if c.startswith("InvestmentMemo")]
+    assert len(memo_calls) == 1
+    assert '"house_adjusted_ebit": 18.5' in mock_llm.memo_inputs[0]
+
+
+def test_structured_output_fallback_and_raw_json_recovery() -> None:
+    # Rejects default json_schema (additionalProperties), succeeds via function_calling,
+    # and falls back to raw JSON for InvestmentMemo.
+    mock_llm = _MockResearchLLM(
+        reject_strict_schema=True,
+        fail_all_structured_for_memo=True,
+    )
+
+    final_state = run_research("ACME", llm=mock_llm)
+    assert final_state["errors"] == []
+    assert final_state["financials"] is not None
+    assert final_state["transcript_analysis"] is not None
+    assert final_state["final_memo"] is not None
+    assert "NormalizedFinancials:function_calling" in mock_llm.calls
+    assert "TranscriptAnalysis:function_calling" in mock_llm.calls
+    assert "raw_json_invoke" in mock_llm.calls
+
+
+def test_graph_records_readable_error_without_crashing() -> None:
+    mock_llm = _MockResearchLLM(fail_transcript=True)
+    final_state = run_research("ACME", llm=mock_llm)
+
+    assert final_state["transcript_analysis"] is None
+    assert final_state["financials"] is not None
+    assert final_state["final_memo"] is not None
+    assert len(final_state["errors"]) == 1
+    assert "transcript_analysis_node failed" in final_state["errors"][0]
+    assert "Simulated transcript LLM outage" in final_state["errors"][0]

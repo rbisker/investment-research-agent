@@ -1,0 +1,571 @@
+"""Deterministic Python financial compute layer using exact Decimal arithmetic."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping, Sequence
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Literal
+
+from research_agent.schemas import (
+    AdjustmentLineItem,
+    NormalizedFinancials,
+    ResearchState,
+)
+from research_agent.tools import verify_ebit_bridge
+
+TreatmentType = Literal["ADDED_BACK", "DEDUCTED_AS_REAL_COST", "EXCLUDED"]
+VALID_TREATMENTS: frozenset[str] = frozenset(
+    {"ADDED_BACK", "DEDUCTED_AS_REAL_COST", "EXCLUDED"}
+)
+
+_SBC_PATTERN = re.compile(r"\b(sbc|stock[- ]based|share[- ]based)\b", re.IGNORECASE)
+_CAP_SOFTWARE_AMORT_PATTERN = re.compile(
+    r"amortization.*(software|internal[- ]use|development)|"
+    r"(software|internal[- ]use|development).*amortization",
+    re.IGNORECASE,
+)
+
+_CONTEXT_METRIC_KEYS: tuple[str, ...] = (
+    "revenue_millions",
+    "revenue",
+    "dso_days",
+    "prior_dso_days",
+    "dso_prior_days",
+    "ar_yoy_pct",
+    "revenue_yoy_pct",
+    "sbc_millions",
+    "ocf_millions",
+    "capex_millions",
+    "capitalized_software_millions",
+)
+
+
+def _to_decimal(value: float | str | Decimal, field_name: str = "value") -> Decimal:
+    """Convert a numeric value to a finite ``Decimal``."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field_name} must be numeric, got bool.")
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field_name} must be finite, got {value!r}.")
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{field_name} must be finite, got {value!r}.")
+    try:
+        dec = Decimal(str(value))
+    except Exception as exc:
+        raise ValueError(f"{field_name} could not be converted to Decimal: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be finite, got {value!r}.")
+    return dec
+
+
+def _quantize_float(value: Decimal, places: int = 2) -> float:
+    """Round a ``Decimal`` half-up to ``places`` decimal digits and return ``float``."""
+    quant = Decimal(1) if places <= 0 else Decimal(f"1.{'0' * places}")
+    return float(value.quantize(quant, rounding=ROUND_HALF_UP))
+
+
+def _is_sbc_item(item_name: str) -> bool:
+    """Return True if ``item_name`` represents stock-based compensation."""
+    return bool(_SBC_PATTERN.search(item_name))
+
+
+def _is_cap_software_amort_item(item_name: str) -> bool:
+    """Return True if ``item_name`` represents capitalized software amortization."""
+    return bool(_CAP_SOFTWARE_AMORT_PATTERN.search(item_name))
+
+
+def recompute_house_adjusted_ebit(
+    gaap_operating_income: float,
+    adjustments: Sequence[AdjustmentLineItem],
+) -> float:
+    """Deterministically compute ``house_adjusted_ebit`` using ``verify_ebit_bridge``.
+
+    Only items with ``treatment == 'ADDED_BACK'`` are added back to
+    ``gaap_operating_income``. Items marked ``DEDUCTED_AS_REAL_COST`` or
+    ``EXCLUDED`` remain deducted in GAAP EBIT and contribute ``0`` add-back.
+    """
+    allowed_add_backs = [
+        float(_to_decimal(item.amount_millions, f"adjustments[{idx}].amount_millions"))
+        for idx, item in enumerate(adjustments)
+        if item.treatment == "ADDED_BACK"
+    ]
+    gaap_clean = float(_to_decimal(gaap_operating_income, "gaap_operating_income"))
+    return float(
+        verify_ebit_bridge.invoke(
+            {"gaap_ebit": gaap_clean, "adjustments": allowed_add_backs}
+        )
+    )
+
+
+def recompute_house_free_cash_flow(
+    operating_cash_flow: float,
+    capex: float,
+    sbc: float = 0.0,
+    capitalized_software: float = 0.0,
+) -> float:
+    """Compute house Free Cash Flow using exact ``Decimal`` subtraction.
+
+    Outflow arguments (``capex``, ``sbc``, ``capitalized_software``) may be passed
+    either as positive magnitudes or negative cash-flow table values; their
+    absolute magnitudes are deducted from ``operating_cash_flow``.
+    """
+    ocf_dec = _to_decimal(operating_cash_flow, "operating_cash_flow")
+    capex_dec = abs(_to_decimal(capex, "capex"))
+    sbc_dec = abs(_to_decimal(sbc, "sbc"))
+    cap_sw_dec = abs(_to_decimal(capitalized_software, "capitalized_software"))
+    return float(ocf_dec - capex_dec - cap_sw_dec - sbc_dec)
+
+
+def enforce_house_addback_rules(
+    adjustments: Sequence[AdjustmentLineItem],
+) -> tuple[list[AdjustmentLineItem], list[str]]:
+    """Enforce mandatory house rules on LLM-extracted adjustments.
+
+    - Stock-based compensation can never be ``ADDED_BACK``; it is coerced to
+      ``DEDUCTED_AS_REAL_COST``.
+    - Amortization of capitalized internal-use/development software can never
+      be ``ADDED_BACK``; it is coerced to ``EXCLUDED``.
+    """
+    updated: list[AdjustmentLineItem] = []
+    audit_log: list[str] = []
+
+    for item in adjustments:
+        if _is_sbc_item(item.item_name) and item.treatment == "ADDED_BACK":
+            coerced = item.model_copy(
+                update={
+                    "treatment": "DEDUCTED_AS_REAL_COST",
+                    "rationale": (
+                        f"{item.rationale} [House Rule Enforcement: SBC coerced from "
+                        "ADDED_BACK to DEDUCTED_AS_REAL_COST]"
+                    ),
+                }
+            )
+            updated.append(AdjustmentLineItem.model_validate(coerced))
+            audit_log.append(
+                f"House rule enforced on '{item.item_name}': reclassified "
+                "ADDED_BACK -> DEDUCTED_AS_REAL_COST."
+            )
+        elif _is_cap_software_amort_item(item.item_name) and item.treatment == "ADDED_BACK":
+            coerced = item.model_copy(
+                update={
+                    "treatment": "EXCLUDED",
+                    "rationale": (
+                        f"{item.rationale} [House Rule Enforcement: Capitalized software "
+                        "amortization coerced from ADDED_BACK to EXCLUDED]"
+                    ),
+                }
+            )
+            updated.append(AdjustmentLineItem.model_validate(coerced))
+            audit_log.append(
+                f"House rule enforced on '{item.item_name}': reclassified "
+                "ADDED_BACK -> EXCLUDED."
+            )
+        else:
+            updated.append(AdjustmentLineItem.model_validate(item))
+
+    return updated, audit_log
+
+
+def _find_adjustment_index(adjustments: Sequence[AdjustmentLineItem], item_name: str) -> int:
+    """Locate a single adjustment index by exact or unique substring match."""
+    target = item_name.strip().lower()
+    if not target:
+        raise ValueError("Adjustment item_name must be non-empty.")
+
+    for idx, item in enumerate(adjustments):
+        if item.item_name.strip().lower() == target:
+            return idx
+
+    partial_matches = [
+        idx for idx, item in enumerate(adjustments) if target in item.item_name.strip().lower()
+    ]
+    if len(partial_matches) == 1:
+        return partial_matches[0]
+    if len(partial_matches) > 1:
+        matched_names = [adjustments[idx].item_name for idx in partial_matches]
+        raise ValueError(
+            f"Ambiguous adjustment override '{item_name}' matched multiple items: {matched_names}"
+        )
+    raise KeyError(f"Adjustment line item '{item_name}' not found.")
+
+
+def override_adjustment_item(
+    adjustments: Sequence[AdjustmentLineItem],
+    item_name: str,
+    *,
+    amount_millions: float | None = None,
+    treatment: TreatmentType | None = None,
+    rationale: str | None = None,
+    filing_citation: str | None = None,
+) -> tuple[list[AdjustmentLineItem], list[str]]:
+    """Override fields on a matching adjustment line item and return an audit trail."""
+    updated = [AdjustmentLineItem.model_validate(item) for item in adjustments]
+    idx = _find_adjustment_index(updated, item_name)
+    existing = updated[idx]
+
+    changes: dict[str, Any] = {}
+    diff_notes: list[str] = []
+
+    if amount_millions is not None:
+        clean_amount = float(_to_decimal(amount_millions, f"{item_name}.amount_millions"))
+        if clean_amount != existing.amount_millions:
+            diff_notes.append(f"amount_millions {existing.amount_millions} -> {clean_amount}")
+        changes["amount_millions"] = clean_amount
+
+    if treatment is not None:
+        if treatment not in VALID_TREATMENTS:
+            raise ValueError(
+                f"Invalid treatment '{treatment}' for '{item_name}'. "
+                f"Expected one of {sorted(VALID_TREATMENTS)}."
+            )
+        if treatment != existing.treatment:
+            diff_notes.append(f"treatment {existing.treatment} -> {treatment}")
+        changes["treatment"] = treatment
+
+    if filing_citation is not None:
+        changes["filing_citation"] = filing_citation
+        if filing_citation != existing.filing_citation:
+            diff_notes.append(f"filing_citation updated to '{filing_citation}'")
+
+    if rationale is not None:
+        changes["rationale"] = rationale
+    elif diff_notes:
+        changes["rationale"] = (
+            f"{existing.rationale} [Programmatic Override: {', '.join(diff_notes)}]"
+        )
+
+    if changes:
+        updated[idx] = AdjustmentLineItem.model_validate(existing.model_copy(update=changes))
+
+    audit_log: list[str] = []
+    if diff_notes:
+        audit_log.append(
+            f"Programmatic override on '{existing.item_name}': {', '.join(diff_notes)}."
+        )
+    elif changes:
+        audit_log.append(f"Programmatic override on '{existing.item_name}': metadata updated.")
+
+    return updated, audit_log
+
+
+def reclassify_adjustment(
+    adjustments: Sequence[AdjustmentLineItem],
+    item_name: str,
+    treatment: TreatmentType,
+    rationale: str | None = None,
+) -> tuple[list[AdjustmentLineItem], list[str]]:
+    """Reclassify an adjustment line item's treatment and record the audit entry."""
+    return override_adjustment_item(
+        adjustments,
+        item_name,
+        treatment=treatment,
+        rationale=rationale,
+    )
+
+
+def compute_derived_metrics(
+    financials: NormalizedFinancials,
+    context_metrics: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Compute deterministic derived financial ratios and deltas via ``Decimal``."""
+    metrics: dict[str, float] = {}
+    for key, val in financials.extra_metrics.items():
+        metrics[key] = float(_to_decimal(val, f"extra_metrics[{key}]"))
+
+    if context_metrics:
+        for key, val in context_metrics.items():
+            metrics[key] = float(_to_decimal(val, f"context_metrics[{key}]"))
+
+    gaap_dec = _to_decimal(financials.gaap_operating_income, "gaap_operating_income")
+    house_ebit_dec = _to_decimal(financials.house_adjusted_ebit, "house_adjusted_ebit")
+    house_fcf_dec = _to_decimal(financials.house_free_cash_flow, "house_free_cash_flow")
+
+    metrics["ebit_adjustment_delta"] = float(house_ebit_dec - gaap_dec)
+
+    excluded_total = Decimal(0)
+    allowed_total = Decimal(0)
+    sbc_from_items = Decimal(0)
+    found_sbc_item = False
+
+    for item in financials.adjustments:
+        amt = _to_decimal(item.amount_millions, f"adjustment[{item.item_name}]")
+        if item.treatment == "ADDED_BACK":
+            allowed_total += amt
+        else:
+            excluded_total += amt
+        if _is_sbc_item(item.item_name):
+            sbc_from_items += amt
+            found_sbc_item = True
+
+    metrics["total_allowed_addbacks"] = float(allowed_total)
+    metrics["total_excluded_addbacks"] = float(excluded_total)
+
+    if "sbc_millions" not in metrics and found_sbc_item:
+        metrics["sbc_millions"] = float(sbc_from_items)
+
+    revenue_val = metrics.get("revenue_millions", metrics.get("revenue"))
+    if revenue_val is not None:
+        rev_dec = _to_decimal(revenue_val, "revenue_millions")
+        if rev_dec > Decimal(0):
+            hundred = Decimal(100)
+            metrics["gaap_operating_margin_pct"] = _quantize_float(
+                (gaap_dec / rev_dec) * hundred, 2
+            )
+            metrics["house_adjusted_ebit_margin_pct"] = _quantize_float(
+                (house_ebit_dec / rev_dec) * hundred, 2
+            )
+            metrics["house_fcf_margin_pct"] = _quantize_float(
+                (house_fcf_dec / rev_dec) * hundred, 2
+            )
+            if "sbc_millions" in metrics:
+                sbc_dec = _to_decimal(metrics["sbc_millions"], "sbc_millions")
+                metrics["sbc_pct_of_revenue"] = _quantize_float(
+                    (sbc_dec / rev_dec) * hundred, 2
+                )
+
+    prior_dso = metrics.get("prior_dso_days", metrics.get("dso_prior_days"))
+    if "dso_days" in metrics and prior_dso is not None:
+        dso_delta = _to_decimal(metrics["dso_days"], "dso_days") - _to_decimal(
+            prior_dso, "prior_dso_days"
+        )
+        metrics["dso_delta_days"] = _quantize_float(dso_delta, 2)
+
+    if "ar_yoy_pct" in metrics and "revenue_yoy_pct" in metrics:
+        spread = (
+            _to_decimal(metrics["ar_yoy_pct"], "ar_yoy_pct")
+            - _to_decimal(metrics["revenue_yoy_pct"], "revenue_yoy_pct")
+        ) * Decimal(100)
+        metrics["ar_vs_revenue_growth_spread_bps"] = _quantize_float(spread, 1)
+
+    return metrics
+
+
+def _coerce_ad_hoc_adjustment(raw: AdjustmentLineItem | Mapping[str, Any]) -> AdjustmentLineItem:
+    """Convert a dict or ``AdjustmentLineItem`` into a validated ``AdjustmentLineItem``."""
+    if isinstance(raw, AdjustmentLineItem):
+        return AdjustmentLineItem.model_validate(raw)
+    payload = dict(raw)
+    payload.setdefault("rationale", "Programmatic ad-hoc adjustment applied by compute layer.")
+    payload.setdefault("filing_citation", "Programmatic Override")
+    return AdjustmentLineItem.model_validate(payload)
+
+
+def apply_financial_overrides(
+    financials: NormalizedFinancials | Mapping[str, Any],
+    overrides: Mapping[str, Any] | None = None,
+    *,
+    enforce_house_rules: bool = True,
+) -> tuple[NormalizedFinancials, list[str]]:
+    """Apply house rules, programmatic overrides, and deterministic EBIT/metric computation.
+
+    Returns ``(final_normalized_financials, audit_trail)``.
+    """
+    model = NormalizedFinancials.model_validate(financials)
+    audit_trail: list[str] = []
+
+    adjustments = [AdjustmentLineItem.model_validate(item) for item in model.adjustments]
+    if enforce_house_rules:
+        adjustments, rule_audit = enforce_house_addback_rules(adjustments)
+        audit_trail.extend(rule_audit)
+
+    period = model.period
+    gaap_ebit = model.gaap_operating_income
+    house_fcf = model.house_free_cash_flow
+    red_flags = list(model.accounting_red_flags)
+    extra_metrics = dict(model.extra_metrics)
+    override_dict = dict(overrides) if overrides else {}
+
+    if "period" in override_dict and override_dict["period"] is not None:
+        new_period = str(override_dict["period"])
+        if new_period != period:
+            audit_trail.append(f"Programmatic override on 'period': {period} -> {new_period}.")
+        period = new_period
+
+    if (
+        "gaap_operating_income" in override_dict
+        and override_dict["gaap_operating_income"] is not None
+    ):
+        new_gaap = float(
+            _to_decimal(override_dict["gaap_operating_income"], "gaap_operating_income")
+        )
+        if new_gaap != gaap_ebit:
+            audit_trail.append(
+                f"Programmatic override on 'gaap_operating_income': {gaap_ebit} -> {new_gaap}."
+            )
+        gaap_ebit = new_gaap
+
+    if "extra_metrics" in override_dict and isinstance(override_dict["extra_metrics"], Mapping):
+        for k, v in override_dict["extra_metrics"].items():
+            extra_metrics[str(k)] = float(_to_decimal(v, f"extra_metrics[{k}]"))
+
+    for key in _CONTEXT_METRIC_KEYS:
+        if key in override_dict and override_dict[key] is not None:
+            extra_metrics[key] = float(_to_decimal(override_dict[key], key))
+
+    adj_overrides = override_dict.get("adjustment_overrides")
+    if isinstance(adj_overrides, Mapping):
+        for item_name, spec in adj_overrides.items():
+            if isinstance(spec, Mapping):
+                adjustments, item_audit = override_adjustment_item(
+                    adjustments,
+                    str(item_name),
+                    amount_millions=spec.get("amount_millions"),
+                    treatment=spec.get("treatment"),
+                    rationale=spec.get("rationale"),
+                    filing_citation=spec.get("filing_citation"),
+                )
+            elif isinstance(spec, str) and spec in VALID_TREATMENTS:
+                adjustments, item_audit = reclassify_adjustment(
+                    adjustments,
+                    str(item_name),
+                    treatment=spec,  # type: ignore[arg-type]
+                )
+            elif isinstance(spec, (int, float, Decimal)) and not isinstance(spec, bool):
+                adjustments, item_audit = override_adjustment_item(
+                    adjustments,
+                    str(item_name),
+                    amount_millions=float(_to_decimal(spec, str(item_name))),
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported adjustment override spec for '{item_name}': {spec!r}"
+                )
+            audit_trail.extend(item_audit)
+    elif isinstance(adj_overrides, Sequence) and not isinstance(adj_overrides, (str, bytes)):
+        for entry in adj_overrides:
+            if not isinstance(entry, Mapping) or "item_name" not in entry:
+                raise ValueError(
+                    f"List entry in adjustment_overrides must be a mapping with 'item_name': {entry!r}"
+                )
+            adjustments, item_audit = override_adjustment_item(
+                adjustments,
+                str(entry["item_name"]),
+                amount_millions=entry.get("amount_millions"),
+                treatment=entry.get("treatment"),
+                rationale=entry.get("rationale"),
+                filing_citation=entry.get("filing_citation"),
+            )
+            audit_trail.extend(item_audit)
+
+    reclassify_map = override_dict.get("reclassify")
+    if isinstance(reclassify_map, Mapping):
+        for item_name, new_treatment in reclassify_map.items():
+            adjustments, item_audit = reclassify_adjustment(
+                adjustments,
+                str(item_name),
+                treatment=new_treatment,
+            )
+            audit_trail.extend(item_audit)
+
+    ad_hoc_items = override_dict.get("add_adjustments") or override_dict.get(
+        "ad_hoc_adjustments"
+    )
+    if ad_hoc_items:
+        for raw_item in ad_hoc_items:
+            coerced_item = _coerce_ad_hoc_adjustment(raw_item)
+            adjustments.append(coerced_item)
+            audit_trail.append(
+                f"Added ad-hoc adjustment '{coerced_item.item_name}' "
+                f"({coerced_item.amount_millions}M, {coerced_item.treatment})."
+            )
+
+    if (
+        "house_free_cash_flow" in override_dict
+        and override_dict["house_free_cash_flow"] is not None
+    ):
+        new_fcf = float(
+            _to_decimal(override_dict["house_free_cash_flow"], "house_free_cash_flow")
+        )
+        if new_fcf != house_fcf:
+            audit_trail.append(
+                f"Programmatic override on 'house_free_cash_flow': {house_fcf} -> {new_fcf}."
+            )
+        house_fcf = new_fcf
+    elif any(
+        k in override_dict
+        for k in ("ocf_millions", "capex_millions", "capitalized_software_millions")
+    ):
+        ocf_val = extra_metrics.get("ocf_millions")
+        capex_val = extra_metrics.get("capex_millions", 0.0)
+        cap_sw_val = extra_metrics.get("capitalized_software_millions", 0.0)
+        sbc_val = extra_metrics.get(
+            "sbc_millions",
+            sum(a.amount_millions for a in adjustments if _is_sbc_item(a.item_name)),
+        )
+        if ocf_val is not None:
+            recomputed_fcf = recompute_house_free_cash_flow(
+                operating_cash_flow=ocf_val,
+                capex=capex_val,
+                sbc=sbc_val,
+                capitalized_software=cap_sw_val,
+            )
+            if recomputed_fcf != house_fcf:
+                audit_trail.append(
+                    f"Recomputed house_free_cash_flow from {house_fcf} to {recomputed_fcf}."
+                )
+            house_fcf = recomputed_fcf
+
+    if "accounting_red_flags" in override_dict and isinstance(
+        override_dict["accounting_red_flags"], Sequence
+    ):
+        red_flags = [str(flag) for flag in override_dict["accounting_red_flags"]]
+        audit_trail.append("Replaced accounting_red_flags via programmatic override.")
+
+    if "add_red_flags" in override_dict and isinstance(
+        override_dict["add_red_flags"], Sequence
+    ):
+        for flag in override_dict["add_red_flags"]:
+            flag_str = str(flag)
+            if flag_str not in red_flags:
+                red_flags.append(flag_str)
+                audit_trail.append(f"Added accounting red flag: {flag_str}")
+
+    recomputed_ebit = recompute_house_adjusted_ebit(gaap_ebit, adjustments)
+    if recomputed_ebit != model.house_adjusted_ebit:
+        audit_trail.append(
+            f"Recomputed house_adjusted_ebit from {model.house_adjusted_ebit} "
+            f"to {recomputed_ebit} via verify_ebit_bridge."
+        )
+
+    for entry in audit_trail:
+        audit_flag = f"[Audit] {entry}"
+        if audit_flag not in red_flags:
+            red_flags.append(audit_flag)
+
+    preliminary = NormalizedFinancials(
+        ticker=model.ticker,
+        period=period,
+        gaap_operating_income=gaap_ebit,
+        house_adjusted_ebit=recomputed_ebit,
+        house_free_cash_flow=house_fcf,
+        adjustments=adjustments,
+        accounting_red_flags=red_flags,
+        extra_metrics=extra_metrics,
+    )
+    derived_metrics = compute_derived_metrics(preliminary)
+
+    finalized = preliminary.model_copy(update={"extra_metrics": derived_metrics})
+    return NormalizedFinancials.model_validate(finalized), audit_trail
+
+
+def compute_financials_node(state: ResearchState) -> dict[str, Any]:
+    """LangGraph node that deterministically normalizes and verifies financials."""
+    financials = state.get("financials")
+    if financials is None:
+        return {
+            "errors": [
+                "compute_financials_node skipped: state['financials'] is None."
+            ]
+        }
+
+    try:
+        overrides = state.get("financial_overrides")
+        normalized, _audit_trail = apply_financial_overrides(financials, overrides)
+        return {"financials": normalized}
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "errors": [f"compute_financials_node failed: {exc}"],
+        }

@@ -1,0 +1,335 @@
+"""Multi-agent LangGraph research pipeline with parallel fan-out and barrier fan-in."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any
+
+from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel
+
+from research_agent.compute_financials import compute_financials_node
+from research_agent.schemas import (
+    InvestmentMemo,
+    NormalizedFinancials,
+    ResearchState,
+    TranscriptAnalysis,
+)
+from research_agent.skill_loader import get_skill_prompt
+from research_agent.tools import (
+    fetch_earnings_transcript,
+    fetch_financial_documents,
+    fetch_investment_thesis,
+)
+
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
+
+_SCHEMA_REJECTION_MARKERS: tuple[str, ...] = (
+    "additionalproperties",
+    "additional_properties",
+    "json_schema",
+    "response_format",
+    "strict",
+    "structured_output",
+    "schema",
+    "function_calling",
+    "tool_choice",
+    "unsupported",
+)
+
+
+def _get_llm(
+    model: str | None = None,
+    temperature: float = 0.0,
+) -> ChatOpenAI:
+    """Create a configured ``ChatOpenAI`` client from environment variables."""
+    load_dotenv()
+    resolved_model = model or os.getenv("DEFAULT_MODEL") or DEFAULT_MODEL_NAME
+    api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
+    base_url = os.getenv("OPENROUTER_BASE_URL") or (
+        DEFAULT_OPENROUTER_BASE_URL if os.getenv("OPENROUTER_API_KEY") else None
+    )
+
+    kwargs: dict[str, Any] = {
+        "model": resolved_model,
+        "temperature": temperature,
+    }
+    if api_key:
+        kwargs["api_key"] = api_key
+    if base_url:
+        kwargs["base_url"] = base_url
+
+    return ChatOpenAI(**kwargs)
+
+
+def _is_schema_rejection_error(exc: Exception) -> bool:
+    """Return True if an LLM error looks like strict JSON schema rejection."""
+    if getattr(exc, "status_code", None) == 400:
+        return True
+    message = str(exc).lower()
+    return any(marker in message for marker in _SCHEMA_REJECTION_MARKERS)
+
+
+def _extract_json_payload(raw_response: Any) -> str:
+    """Extract a JSON object string from an LLM message or raw string."""
+    content = getattr(raw_response, "content", raw_response)
+    if isinstance(content, list):
+        text_parts = [
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        ]
+        text = "\n".join(text_parts)
+    else:
+        text = str(content)
+
+    text = text.strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    start_idx = text.find("{")
+    end_idx = text.rfind("}")
+    if start_idx != -1 and end_idx > start_idx:
+        return text[start_idx : end_idx + 1]
+    return text
+
+
+def _validate_structured_result[TModel: BaseModel](result: Any, schema: type[TModel]) -> TModel:
+    """Coerce dict or Pydantic result into ``schema``."""
+    if isinstance(result, schema):
+        return result
+    return schema.model_validate(result)
+
+
+def _invoke_structured[TModel: BaseModel](
+    llm: Any, schema: type[TModel], messages: list[Any]
+) -> TModel:
+    """Invoke an LLM for structured output with fallback for strict schema rejections."""
+    try:
+        structured_llm = llm.with_structured_output(schema)
+        result = structured_llm.invoke(messages)
+        return _validate_structured_result(result, schema)
+    except Exception as primary_exc:
+        if not _is_schema_rejection_error(primary_exc):
+            raise
+
+        try:
+            fallback_llm = llm.with_structured_output(schema, method="function_calling")
+            result = fallback_llm.invoke(messages)
+            return _validate_structured_result(result, schema)
+        except Exception as secondary_exc:
+            if not isinstance(secondary_exc, TypeError) and not _is_schema_rejection_error(
+                secondary_exc
+            ):
+                raise
+
+            schema_json = json.dumps(schema.model_json_schema(), indent=2)
+            json_messages = [
+                *messages,
+                HumanMessage(
+                    content=(
+                        "Respond ONLY with a single valid JSON object matching this exact "
+                        f"JSON Schema (no markdown commentary):\n{schema_json}"
+                    )
+                ),
+            ]
+            raw_response = llm.invoke(json_messages)
+            payload = _extract_json_payload(raw_response)
+            return schema.model_validate_json(payload)
+
+
+def _resolve_llm(llm: Any | None) -> Any:
+    """Return an injected LLM or instantiate the default configured client."""
+    return llm if llm is not None else _get_llm()
+
+
+def _make_financial_analysis_node(llm: Any | None = None):
+    """Build the financial analysis LangGraph node."""
+
+    def financial_analysis_node(state: ResearchState) -> dict[str, Any]:
+        ticker = state["ticker"].strip().upper()
+        try:
+            skill_prompt = get_skill_prompt("non-gaap-adjustments")
+            documents_text = fetch_financial_documents.invoke({"ticker": ticker})
+
+            system_msg = SystemMessage(
+                content=(
+                    f"{skill_prompt}\n\n"
+                    "You are executing the Financial Normalization step of an institutional "
+                    "equity research workflow. Reconcile GAAP figures against management "
+                    "non-GAAP claims across all available sources (SEC 10-Q/10-K filings, "
+                    "earnings press releases, and IR presentations when present). "
+                    "Include key quantitative metrics in `extra_metrics` such as "
+                    "`revenue_millions`, `dso_days`, `prior_dso_days`, `ar_yoy_pct`, "
+                    "`revenue_yoy_pct`, `rpo_yoy_pct`, and `sbc_millions` when disclosed."
+                )
+            )
+            human_msg = HumanMessage(
+                content=(
+                    f"Analyze all financial documents below for ticker '{ticker}' and produce "
+                    "the structured NormalizedFinancials output.\n\n"
+                    f"{documents_text}"
+                )
+            )
+            client = _resolve_llm(llm)
+            financials = _invoke_structured(client, NormalizedFinancials, [system_msg, human_msg])
+            return {"financials": financials}
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "financials": None,
+                "errors": [f"financial_analysis_node failed for '{ticker}': {exc}"],
+            }
+
+    return financial_analysis_node
+
+
+def _make_transcript_analysis_node(llm: Any | None = None):
+    """Build the transcript red-flag analysis LangGraph node."""
+
+    def transcript_analysis_node(state: ResearchState) -> dict[str, Any]:
+        ticker = state["ticker"].strip().upper()
+        try:
+            skill_prompt = get_skill_prompt("earnings-red-flags")
+            transcript_text = fetch_earnings_transcript.invoke({"ticker": ticker})
+
+            system_msg = SystemMessage(
+                content=(
+                    f"{skill_prompt}\n\n"
+                    "You are executing the Earnings Transcript Red-Flag step of an "
+                    "institutional equity research workflow. Extract verbatim quotes, "
+                    "speaker attributions, hedging/evasive Q&A signals, and unanswered "
+                    "analyst questions."
+                )
+            )
+            human_msg = HumanMessage(
+                content=(
+                    f"Analyze the earnings call transcript below for ticker '{ticker}' and "
+                    "produce the structured TranscriptAnalysis output.\n\n"
+                    f"{transcript_text}"
+                )
+            )
+            client = _resolve_llm(llm)
+            analysis = _invoke_structured(client, TranscriptAnalysis, [system_msg, human_msg])
+            return {"transcript_analysis": analysis}
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "transcript_analysis": None,
+                "errors": [f"transcript_analysis_node failed for '{ticker}': {exc}"],
+            }
+
+    return transcript_analysis_node
+
+
+def _make_thesis_synthesis_node(llm: Any | None = None):
+    """Build the final thesis pressure-test synthesis LangGraph node."""
+
+    def thesis_synthesis_node(state: ResearchState) -> dict[str, Any]:
+        ticker = state["ticker"].strip().upper()
+        try:
+            skill_prompt = get_skill_prompt("thesis-pressure-test")
+            thesis_text = (state.get("thesis_text") or "").strip()
+            if not thesis_text:
+                thesis_text = fetch_investment_thesis.invoke({"ticker": ticker})
+
+            financials = state.get("financials")
+            transcript_analysis = state.get("transcript_analysis")
+            upstream_errors = state.get("errors") or []
+
+            financials_json = (
+                financials.model_dump_json(indent=2)
+                if financials is not None
+                else "UNAVAILABLE (financial analysis branch failed or produced no output)"
+            )
+            transcript_json = (
+                transcript_analysis.model_dump_json(indent=2)
+                if transcript_analysis is not None
+                else "UNAVAILABLE (transcript analysis branch failed or produced no output)"
+            )
+            errors_block = (
+                "\n".join(f"- {err}" for err in upstream_errors)
+                if upstream_errors
+                else "None"
+            )
+
+            system_msg = SystemMessage(
+                content=(
+                    f"{skill_prompt}\n\n"
+                    "You are executing the Thesis Pressure-Test Synthesis step of an "
+                    "institutional equity research workflow. Pressure-test every pillar "
+                    "against the verified house-normalized financials and transcript signals."
+                )
+            )
+            human_msg = HumanMessage(
+                content=(
+                    f"Synthesize the InvestmentMemo for ticker '{ticker}'.\n\n"
+                    f"### Investment Thesis\n{thesis_text}\n\n"
+                    f"### Verified NormalizedFinancials\n{financials_json}\n\n"
+                    f"### TranscriptAnalysis\n{transcript_json}\n\n"
+                    f"### Upstream Pipeline Errors\n{errors_block}"
+                )
+            )
+            client = _resolve_llm(llm)
+            memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
+            return {
+                "thesis_text": thesis_text,
+                "final_memo": memo,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "final_memo": None,
+                "errors": [f"thesis_synthesis_node failed for '{ticker}': {exc}"],
+            }
+
+    return thesis_synthesis_node
+
+
+def build_research_graph(llm: Any | None = None):
+    """Build and compile the 4-node parallel fan-out / barrier fan-in LangGraph."""
+    builder = StateGraph(ResearchState)
+
+    builder.add_node("financial_analysis_node", _make_financial_analysis_node(llm))
+    builder.add_node("compute_financials_node", compute_financials_node)
+    builder.add_node("transcript_analysis_node", _make_transcript_analysis_node(llm))
+    builder.add_node("thesis_synthesis_node", _make_thesis_synthesis_node(llm))
+
+    # Fan-out from START into two parallel branches
+    builder.add_edge(START, "financial_analysis_node")
+    builder.add_edge("financial_analysis_node", "compute_financials_node")
+    builder.add_edge(START, "transcript_analysis_node")
+
+    # Barrier fan-in: thesis_synthesis_node runs once after both branches finish
+    builder.add_edge(
+        ["compute_financials_node", "transcript_analysis_node"],
+        "thesis_synthesis_node",
+    )
+    builder.add_edge("thesis_synthesis_node", END)
+
+    return builder.compile()
+
+
+def run_research(
+    ticker: str,
+    thesis_text: str | None = None,
+    financial_overrides: dict[str, Any] | None = None,
+    *,
+    llm: Any | None = None,
+) -> ResearchState:
+    """Execute the multi-agent research graph for ``ticker`` and return final state."""
+    normalized_ticker = ticker.strip().upper()
+    graph = build_research_graph(llm=llm)
+    initial_state: ResearchState = {
+        "ticker": normalized_ticker,
+        "thesis_text": thesis_text or "",
+        "financial_overrides": financial_overrides,
+        "financials": None,
+        "transcript_analysis": None,
+        "final_memo": None,
+        "errors": [],
+    }
+    return graph.invoke(initial_state)

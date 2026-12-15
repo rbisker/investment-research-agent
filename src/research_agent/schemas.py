@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -177,6 +177,7 @@ class ResearchState(TypedDict):
 
     ticker: str
     thesis_text: str
+    financial_overrides: NotRequired[dict[str, Any] | None]
     financials: NormalizedFinancials | None
     transcript_analysis: TranscriptAnalysis | None
     final_memo: InvestmentMemo | None
