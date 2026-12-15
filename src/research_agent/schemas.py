@@ -145,9 +145,13 @@ class ThesisPillarVerdict(BaseModel):
         ...,
         description="Core falsifiable assumption underlying this thesis pillar.",
     )
-    status: Literal["INTACT", "WEAKENING", "BROKEN"] = Field(
+    status: Literal["INTACT", "AT-RISK", "BROKEN"] = Field(
         ...,
-        description="Current evidentiary status of the pillar.",
+        description=
+        "INTACT: assumption holds with no break triggers met. "
+        "AT-RISK: early negative trends or disclosure opacity, but hard quantitative "
+        "break thresholds are not yet breached. "
+        "BROKEN: an explicit quantitative or qualitative break trigger is directly breached.".",
     )
     supporting_evidence: list[str] = Field(
         ...,

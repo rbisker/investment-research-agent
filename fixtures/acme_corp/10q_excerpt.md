@@ -29,7 +29,7 @@
 | Deferred Revenue (Current + Non-Current) | $312.0 | $284.0 | +9.9% |
 | GAAP Cash Flow from Operations (CFO) | $52.0 | $46.0 | +13.0% |
 | Purchases of Property & Equipment (CapEx) | ($4.0) | ($3.5) | +14.3% |
-| Capitalized Internal-Use Software Additions | ($9.0) | ($5.5) | +63.6% |
+| Capitalized Internal-Use Software Additions | ($10.2) | ($5.5) | +85.5% |
 
 ---
 
@@ -41,11 +41,11 @@ Management highlights Non-GAAP Operating Income, Adjusted EBITDA, and Adjusted F
 | **GAAP Operating Income (EBIT)** | **$10.5** | **$15.0** |
 | (+) Stock-Based Compensation Expense (Note 7) | $42.0 | $31.0 |
 | (+) Restructuring & Transformation Charges (Note 9) | $8.0 | $7.5 |
-| (+) Amortization of Capitalized Internal-Use Software (Note 5) | $4.5 | $3.0 |
-| **Management Non-GAAP Operating Income** | **$65.0** | **$56.5** |
+| (+) Amortization of Capitalized Internal-Use Software (Note 5) | $4.0 | $3.0 |
+| **Management Non-GAAP Operating Income** | **$64.5** | **$56.5** |
 | (+) Depreciation of Property & Equipment | $3.0 | $2.5 |
-| **Management Adjusted EBITDA** | **$68.0** | **$48.0** |
-| *Management Adjusted EBITDA Margin (%)* | *28.8%* | *24.0%* |
+| **Management Adjusted EBITDA** | **$67.5** | **$48.0** |
+| *Management Adjusted EBITDA Margin (%)* | *28.6%* | *24.0%* |
 
 *(Note: Q3 2025 Management Adjusted EBITDA of $48.0M per prior year comparative presentation excluded capitalized software amortization add-back prior to Q1 2026 policy change.)*
 
@@ -53,10 +53,10 @@ Management highlights Non-GAAP Operating Income, Adjusted EBITDA, and Adjusted F
 |---|---:|
 | GAAP Cash Flow from Operations (includes $42.0M non-cash SBC add-back) | $52.0 |
 | Less: Purchases of Property & Equipment | ($4.0) |
-| Less: Capitalized Internal-Use Software Additions | ($9.0) |
-| **GAAP Free Cash Flow (pre-SBC deduction)** | **$39.0** |
+| Less: Capitalized Internal-Use Software Additions | ($10.2) |
+| **GAAP Free Cash Flow (pre-SBC deduction)** | **$37.8** |
 | (+) Cash Restructuring Payments Excluded by Management | $8.0 |
-| (+) Capitalized Software Additions Excluded by Management | $9.0 |
+| (+) Capitalized Software Additions Excluded by Management | $10.2 |
 | **Management "Adjusted Free Cash Flow"** | **$56.0** |
 | *Management Adjusted FCF Margin (%)* | *23.7%* |
 
@@ -65,7 +65,7 @@ Management highlights Non-GAAP Operating Income, Adjusted EBITDA, and Adjusted F
 ### Selected Footnotes
 
 #### Note 5 — Capitalized Internal-Use Software & Gross Margin Mix
-During Q3 2026, the Company capitalized $9.0M of internal-use software development costs (up 63.6% from $5.5M in Q3 2025) and recognized $4.5M of amortization expense within Cost of Revenue and R&D. Beginning in Q1 2026, management began adding back capitalized software amortization to Non-GAAP Operating Income. Separately, GAAP Cost of Revenue increased +30.2% YoY due to elevated third-party GPU and cloud hosting expenses tied to new AI infrastructure tiers and promotional introductory pricing on enterprise renewals.
+During Q3 2026, the Company capitalized $10.2M of internal-use software development costs (up 85.5% from $5.5M in Q3 2025) and recognized $4.0M of amortization expense within Cost of Revenue and R&D. Beginning in Q1 2026, management began adding back capitalized software amortization to Non-GAAP Operating Income. Separately, GAAP Cost of Revenue increased +30.2% YoY due to elevated third-party GPU and cloud hosting expenses tied to new AI infrastructure tiers and promotional introductory pricing on enterprise renewals.
 
 #### Note 7 — Stock-Based Compensation (SBC)
 Total stock-based compensation expense was $42.0M in Q3 2026 (17.8% of revenue), compared to $31.0M in Q3 2025 (15.5% of revenue). Allocation by line item: Cost of Revenue $5.0M, R&D $19.5M, Sales & Marketing $11.5M, and G&A $6.0M. Diluted weighted-average share count increased 4.8% YoY.

@@ -177,7 +177,11 @@ def enforce_house_addback_rules(
                 f"House rule enforced on '{item.item_name}': reclassified "
                 "ADDED_BACK -> DEDUCTED_AS_REAL_COST."
             )
-        elif _is_cap_software_amort_item(item.item_name) and item.treatment == "ADDED_BACK":
+        elif (
+            _is_cap_software_amort_item(item.item_name)
+            and item.treatment == "ADDED_BACK"
+            and item.amount_millions > 0
+        ):
             coerced = item.model_copy(
                 update={
                     "treatment": "EXCLUDED",
