@@ -21,6 +21,7 @@ from research_agent.web_app import (
     SAMPLE_MODE_LABEL,
     build_run_research_kwargs,
     decode_transcript_upload,
+    format_filings_evaluated_label,
     is_sample_mode,
     resolve_target_ticker,
     serialize_research_state,
@@ -191,3 +192,46 @@ def test_render_yaml_matches_free_tier_blueprint() -> None:
     assert "DEFAULT_MODEL" in env_map and "value" in env_map["DEFAULT_MODEL"]
     assert env_map["OPENROUTER_API_KEY"]["sync"] is False
     assert env_map["SEC_EDGAR_IDENTITY"]["sync"] is False
+
+
+def test_format_filings_evaluated_label() -> None:
+    live_memo = InvestmentMemo(
+        ticker="AAPL",
+        executive_summary="Summary.",
+        overall_thesis_status="UNSPECIFIED",
+        pillar_verdicts=[],
+        key_financial_takeaways=["Takeaway"],
+        recommended_follow_up_questions=["Question"],
+        source_filings=[
+            FilingAuditRecord(
+                form="10-Q",
+                filing_date="2026-07-31",
+                period_of_report="2026-06-27",
+                accession_number="0000320193-26-000077",
+            ),
+            FilingAuditRecord(
+                form="8-K",
+                filing_date="2026-07-30",
+                period_of_report="2026-07-30",
+                accession_number="0000320193-26-000074",
+            ),
+        ],
+    )
+    live_label = format_filings_evaluated_label(live_memo)
+    assert live_label.startswith("Filings Evaluated — Source: sec_edgar |")
+    assert "10-Q (Period: 2026-06-27 | Filed: 2026-07-31 | Accession: 0000320193-26-000077)" in live_label
+    assert "8-K (Period: 2026-07-30 | Filed: 2026-07-30 | Accession: 0000320193-26-000074)" in live_label
+
+    fixture_memo = InvestmentMemo(
+        ticker="ACME",
+        executive_summary="Sample.",
+        overall_thesis_status="UNSPECIFIED",
+        pillar_verdicts=[],
+        key_financial_takeaways=["Takeaway"],
+        recommended_follow_up_questions=["Question"],
+        source_filings=[],
+    )
+    assert format_filings_evaluated_label(fixture_memo) == "Filings Evaluated — Source: local_fixture (ACME)"
+
+    empty_live_memo = fixture_memo.model_copy(update={"ticker": "UNKNOWNCO"})
+    assert format_filings_evaluated_label(empty_live_memo) == "Filings Evaluated — None recorded"

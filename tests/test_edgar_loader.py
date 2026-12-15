@@ -404,6 +404,15 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
     assert any("0001111111-26-000009" in entry for entry in state["audit_trail"])
     assert "0001111111-26-000010" in mock_llm.memo_inputs[0]
     assert "Live EDGAR packet for LIVECO" in mock_llm.financial_inputs[0]
+    assert "Filing provenance: source=sec_edgar;" in mock_llm.financial_inputs[0]
+    assert (
+        "form=10-Q, period=2026-09-30, filed=2026-10-30, accession=0001111111-26-000010"
+        in mock_llm.financial_inputs[0]
+    )
+    assert (
+        "form=8-K, period=2026-10-29, filed=2026-10-29, accession=0001111111-26-000009"
+        in mock_llm.financial_inputs[0]
+    )
     assert "QUARTERLY TAKEAWAY MODE" in mock_llm.memo_inputs[0]
     assert "NOT PROVIDED" in mock_llm.memo_inputs[0]
 

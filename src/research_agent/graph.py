@@ -257,12 +257,14 @@ def _make_financial_analysis_node(llm: Any | None = None):
             skill_prompt = get_skill_prompt("non-gaap-adjustments")
             source_filings: list[FilingAuditRecord] = []
             audit_entries: list[str] = []
+            meta_note = ""
 
             if has_local_fixture(ticker):
                 documents_text = fetch_financial_documents.invoke({"ticker": ticker})
                 audit_entries.append(
                     f"Ingested local fixture financial documents for '{ticker}'."
                 )
+                meta_note = f" Filing provenance: source=local_fixture, ticker={ticker}."
             else:
                 packet = load_live_edgar_packet(
                     ticker,
@@ -279,6 +281,15 @@ def _make_financial_analysis_node(llm: Any | None = None):
                         f"accession {rec.accession_number or 'N/A'}): "
                         f"{rec.description or 'SEC filing'}"
                     )
+                if source_filings:
+                    filing_summaries = "; ".join(
+                        f"form={rec.form}, "
+                        f"period={rec.period_of_report or 'Unknown'}, "
+                        f"filed={rec.filing_date or 'Unknown'}, "
+                        f"accession={rec.accession_number or 'Unknown'}"
+                        for rec in source_filings
+                    )
+                    meta_note = f" Filing provenance: source=sec_edgar; {filing_summaries}."
 
             system_msg = SystemMessage(
                 content=(
@@ -286,7 +297,8 @@ def _make_financial_analysis_node(llm: Any | None = None):
                     "You are executing the Financial Normalization step of an institutional "
                     "equity research workflow. Reconcile GAAP figures against management "
                     "non-GAAP claims across all available sources (SEC 10-Q/10-K filings, "
-                    "earnings press releases, and IR presentations when present). "
+                    "earnings press releases, and IR presentations when present)."
+                    f"{meta_note}\n\n"
                     "Include key quantitative metrics in `extra_metrics` such as "
                     "`revenue_millions` (3M quarterly), `revenue_ytd_millions` (matching "
                     "6M/9M YTD revenue when cash flows are YTD), `cash_flow_period_basis` "

@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from research_agent.graph import DEFAULT_MODEL_NAME, run_research
 from research_agent.schemas import InvestmentMemo, NormalizedFinancials, ResearchState
+from research_agent.tools import has_local_fixture
 
 load_dotenv(".env", override=False)
 
@@ -146,6 +147,23 @@ def _status_badge_color(status: str) -> str:
     }.get(status, "primary")
 
 
+def format_filings_evaluated_label(memo: InvestmentMemo) -> str:
+    """Format a concise provenance banner for evaluated filings at the top of the memo."""
+    if memo.source_filings:
+        entries: list[str] = []
+        for rec in memo.source_filings:
+            details = [
+                f"Period: {rec.period_of_report or 'Unknown'}",
+                f"Filed: {rec.filing_date or 'Unknown'}",
+                f"Accession: {rec.accession_number or 'Unknown'}",
+            ]
+            entries.append(f"{rec.form} ({' | '.join(details)})")
+        return "Filings Evaluated — Source: sec_edgar | " + "; ".join(entries)
+    if has_local_fixture(memo.ticker):
+        return f"Filings Evaluated — Source: local_fixture ({memo.ticker})"
+    return "Filings Evaluated — None recorded"
+
+
 def _render_memo_tab(container: ui.column, memo: InvestmentMemo | None) -> None:
     """Render the Memo & Takeaways tab contents."""
     container.clear()
@@ -162,6 +180,9 @@ def _render_memo_tab(container: ui.column, memo: InvestmentMemo | None) -> None:
                     memo.overall_thesis_status,
                     color=_status_badge_color(memo.overall_thesis_status),
                 ).classes("text-sm px-3 py-1")
+            ui.label(format_filings_evaluated_label(memo)).classes(
+                "text-xs text-grey-7 mt-1"
+            )
             if memo.transcript_metadata is not None:
                 tm = memo.transcript_metadata
                 parts = [f"Source: {tm.source}"]
