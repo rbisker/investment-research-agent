@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,11 @@ from nicegui import Client, run, ui
 from nicegui.events import UploadEventArguments
 from pydantic import BaseModel
 
-from research_agent.graph import DEFAULT_MODEL_NAME, run_research
+from research_agent.graph import (
+    DEFAULT_MODEL_NAME,
+    ResearchCancelledError,
+    run_research,
+)
 from research_agent.schemas import InvestmentMemo, NormalizedFinancials, ResearchState
 from research_agent.tools import has_local_fixture
 
@@ -281,6 +286,33 @@ def _run_research_with_console(
     """Execute ``run_research`` while forwarding console output to ``on_line``."""
     with capture_console_output(on_line):
         return run_research(ticker, **kwargs)
+
+
+class ActiveRunController:
+    """Coordinate active research run state and cooperative abort signalling."""
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self.cancel_event: threading.Event | None = None
+
+    def start(self) -> threading.Event:
+        """Mark a run active and return a fresh cancellation ``threading.Event``."""
+        event = threading.Event()
+        self.cancel_event = event
+        self.active = True
+        return event
+
+    def request_abort(self) -> bool:
+        """Signal the active run to abort; return True only when newly signalled."""
+        if not self.active or self.cancel_event is None or self.cancel_event.is_set():
+            return False
+        self.cancel_event.set()
+        return True
+
+    def finish(self) -> None:
+        """Clear active run state once execution completes, fails, or aborts."""
+        self.active = False
+        self.cancel_event = None
 
 
 def format_filings_evaluated_label(memo: InvestmentMemo) -> str:
@@ -586,6 +618,7 @@ def research_page(client: Client) -> None:
     dark_mode = ui.dark_mode()
 
     session_upload: dict[str, str | None] = {"filename": None, "text": None}
+    run_controller = ActiveRunController()
 
     ui.add_head_html(
         """
@@ -760,9 +793,17 @@ def research_page(client: Client) -> None:
                 ui.button("Analyze Most Recent Quarter", icon="play_arrow")
                 .props("no-caps dense color=green-8")
                 .classes("flex-1 single-line-btn text-xs px-2")
-)
+            )
             spinner = ui.spinner("dots", size="sm")
             spinner.set_visibility(False)
+
+        abort_button = (
+            ui.button("Abort Active Run", icon="stop")
+            .props("no-caps dense color=red-8")
+            .classes("w-1/2 single-line-btn text-xs px-2 self-center")
+        )
+        abort_button.disable()
+        abort_button.set_visibility(False)
 
         progress_bar = ui.linear_progress(value=0.0, show_value=False).classes("w-full")
         status_label = ui.label("Ready").classes("text-xs text-grey")
@@ -803,7 +844,20 @@ def research_page(client: Client) -> None:
                     "w-full h-96 font-mono text-xs bg-grey-10 text-grey-2 rounded p-2"
                 )
 
+    def _on_abort_clicked() -> None:
+        if not run_controller.request_abort():
+            return
+        abort_button.disable()
+        if not client.is_deleted and client.id in Client.instances:
+            status_label.set_text("Aborting active run...")
+            console_log.push(
+                "[ABORT] Abort requested by user — halting at next checkpoint..."
+            )
+            ui.notify("Aborting active run...", type="warning")
+
     async def _on_run_clicked() -> None:
+        if run_controller.active:
+            return
         try:
             ticker = resolve_target_ticker(
                 str(source_mode.value),
@@ -817,7 +871,10 @@ def research_page(client: Client) -> None:
         if not is_sample_mode(str(source_mode.value)):
             live_input.set_value(ticker)
 
+        cancel_event = run_controller.start()
         run_button.disable()
+        abort_button.enable()
+        abort_button.set_visibility(True)
         spinner.set_visibility(True)
         progress_bar.set_value(0.02)
         status_label.set_text(f"Initializing research for {ticker}...")
@@ -840,14 +897,14 @@ def research_page(client: Client) -> None:
                 pass
 
         def _apply_progress(pct: int, msg: str) -> None:
-            if client.is_deleted or client.id not in Client.instances:
+            if cancel_event.is_set() or client.is_deleted or client.id not in Client.instances:
                 return
             progress_bar.set_value(max(0.0, min(1.0, pct / 100.0)))
             status_label.set_text(f"[{pct}%] {msg}")
             console_log.push(f"[{pct}%] {msg}")
 
         def _on_progress(pct: int, msg: str) -> None:
-            if client.is_deleted or client.id not in Client.instances:
+            if cancel_event.is_set() or client.is_deleted or client.id not in Client.instances:
                 return
             try:
                 if not loop.is_closed():
@@ -875,8 +932,11 @@ def research_page(client: Client) -> None:
                 transcript_text=run_kwargs["transcript_text"],
                 transcript_provider=run_kwargs["transcript_provider"],
                 on_progress=_on_progress,
+                cancel_event=cancel_event,
                 **extra_transcript_kwargs,
             )
+            if cancel_event.is_set():
+                raise ResearchCancelledError(f"Research run aborted for {ticker}.")
             if not client.is_deleted and client.id in Client.instances:
                 serialized_json = serialize_research_state(result_state)
                 filing_warnings = extract_filing_warnings(result_state)
@@ -936,18 +996,28 @@ def research_page(client: Client) -> None:
                     console_log.push(f"[100%] Completed research for {ticker}")
                     ui.notify(f"Research complete for {ticker}", type="positive")
             del result_state
+        except ResearchCancelledError:
+            if not client.is_deleted and client.id in Client.instances:
+                progress_bar.set_value(0.0)
+                status_label.set_text(f"Aborted research run for {ticker}")
+                console_log.push(f"[ABORT] Research run aborted for {ticker}.")
+                ui.notify(f"Aborted research run for {ticker}", type="warning")
         except Exception as exc:  # noqa: BLE001
             if not client.is_deleted and client.id in Client.instances:
                 status_label.set_text(f"Failed: {exc}")
                 console_log.push(f"[ERROR] Research run failed: {exc}")
                 ui.notify(f"Research run failed: {exc}", type="negative")
         finally:
+            run_controller.finish()
             if not client.is_deleted and client.id in Client.instances:
                 spinner.set_visibility(False)
+                abort_button.disable()
+                abort_button.set_visibility(False)
                 run_button.enable()
             gc.collect()
 
     run_button.on_click(_on_run_clicked)
+    abort_button.on_click(_on_abort_clicked)
 
 
 def main() -> None:

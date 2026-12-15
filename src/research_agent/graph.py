@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -67,6 +68,16 @@ _STAGE_REASONING_ENV_VARS: dict[str, str] = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+class ResearchCancelledError(Exception):
+    """Raised when an active research run is aborted by user request."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    """Raise ``ResearchCancelledError`` if ``cancel_event`` has been signalled."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ResearchCancelledError("Research run aborted by user.")
 
 _QA_HEADING_RE = re.compile(
     r"(?im)^(?:#+\s*)?(?:question[- ]and[- ]answer|questions\s+and\s+answers|q\s*&\s*a)\b"
@@ -291,16 +302,25 @@ def _validate_structured_result[TModel: BaseModel](result: Any, schema: type[TMo
 
 
 def _invoke_structured_once[TModel: BaseModel](
-    llm: Any, schema: type[TModel], messages: list[Any]
+    llm: Any,
+    schema: type[TModel],
+    messages: list[Any],
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> TModel:
     """Invoke an LLM for structured output with fallback for strict schema rejections."""
+    _check_cancelled(cancel_event)
     try:
         structured_llm = llm.with_structured_output(schema)
         result = structured_llm.invoke(messages)
+        _check_cancelled(cancel_event)
         return _validate_structured_result(result, schema)
+    except ResearchCancelledError:
+        raise
     except Exception as primary_exc:
         if not _is_schema_rejection_error(primary_exc):
             raise
+        _check_cancelled(cancel_event)
         logger.warning(
             "%s primary structured output rejected schema (%s); retrying with "
             "method='function_calling'.",
@@ -311,12 +331,16 @@ def _invoke_structured_once[TModel: BaseModel](
         try:
             fallback_llm = llm.with_structured_output(schema, method="function_calling")
             result = fallback_llm.invoke(messages)
+            _check_cancelled(cancel_event)
             return _validate_structured_result(result, schema)
+        except ResearchCancelledError:
+            raise
         except Exception as secondary_exc:
             if not isinstance(secondary_exc, TypeError) and not _is_schema_rejection_error(
                 secondary_exc
             ):
                 raise
+            _check_cancelled(cancel_event)
             logger.warning(
                 "%s function_calling fallback failed (%s); retrying with raw JSON schema prompt.",
                 schema.__name__,
@@ -334,6 +358,7 @@ def _invoke_structured_once[TModel: BaseModel](
                 ),
             ]
             raw_response = llm.invoke(json_messages)
+            _check_cancelled(cancel_event)
             payload = _extract_json_payload(raw_response)
             return schema.model_validate_json(payload)
 
@@ -370,16 +395,26 @@ def _invoke_with_token_retry[TModel: BaseModel](
     *,
     retry_on_token_limit: bool = True,
     max_token_limit_retries: int = 2,
+    cancel_event: threading.Event | None = None,
 ) -> TModel:
     """Invoke structured output and retry with bumped ``max_tokens`` on token limits."""
     current_client = llm
     attempts = 0
     while True:
+        _check_cancelled(cancel_event)
         try:
-            return _invoke_structured_once(current_client, schema, messages)
+            return _invoke_structured_once(
+                current_client,
+                schema,
+                messages,
+                cancel_event=cancel_event,
+            )
+        except ResearchCancelledError:
+            raise
         except Exception as exc:
             if not _is_token_limit_error(exc):
                 raise
+            _check_cancelled(cancel_event)
             if not retry_on_token_limit or attempts >= max_token_limit_retries:
                 logger.error(
                     "%s structured output exhausted token-limit retries (%d/%d): %s",
@@ -423,8 +458,10 @@ def _invoke_structured[TModel: BaseModel](
     retry_on_token_limit: bool = True,
     max_token_limit_retries: int = 2,
     fallback_llm: Any | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> TModel:
     """Invoke structured output with token-limit retry and optional fallback model."""
+    _check_cancelled(cancel_event)
     try:
         return _invoke_with_token_retry(
             llm,
@@ -432,13 +469,17 @@ def _invoke_structured[TModel: BaseModel](
             messages,
             retry_on_token_limit=retry_on_token_limit,
             max_token_limit_retries=max_token_limit_retries,
+            cancel_event=cancel_event,
         )
+    except ResearchCancelledError:
+        raise
     except Exception as primary_exc:
         if fallback_llm is None:
             raise
         if not retry_on_token_limit and _is_token_limit_error(primary_exc):
             # Allow caller (e.g., transcript_analysis_node) to condense oversized prompt first.
             raise
+        _check_cancelled(cancel_event)
         logger.warning(
             "%s primary model '%s' failed (%s); falling back to '%s'.",
             schema.__name__,
@@ -452,6 +493,7 @@ def _invoke_structured[TModel: BaseModel](
             messages,
             retry_on_token_limit=True,
             max_token_limit_retries=max_token_limit_retries,
+            cancel_event=cancel_event,
         )
 
 
@@ -486,12 +528,17 @@ def _resolve_llm_with_fallback(
     return primary, _get_llm(model=fallback_model, stage=stage)
 
 
-def _make_financial_analysis_node(llm: Any | None = None):
+def _make_financial_analysis_node(
+    llm: Any | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+):
     """Build the financial analysis LangGraph node."""
 
     def financial_analysis_node(state: ResearchState) -> dict[str, Any]:
         ticker = state["ticker"].strip().upper()
         try:
+            _check_cancelled(cancel_event)
             skill_prompt = get_skill_prompt("non-gaap-adjustments")
             source_filings: list[FilingAuditRecord] = []
             audit_entries: list[str] = []
@@ -561,18 +608,23 @@ def _make_financial_analysis_node(llm: Any | None = None):
                 )
             )
             client, fallback_client = _resolve_llm_with_fallback(llm, stage="financial")
+            _check_cancelled(cancel_event)
             financials = _invoke_structured(
                 client,
                 NormalizedFinancials,
                 [system_msg, human_msg],
                 fallback_llm=fallback_client,
+                cancel_event=cancel_event,
             )
+            _check_cancelled(cancel_event)
             return {
                 "financials": financials,
                 "source_filings": source_filings,
                 "preloaded_edgar_packet": None,
                 "audit_trail": audit_entries,
             }
+        except ResearchCancelledError:
+            raise
         except PendingPeriodicFilingError as exc:
             msg = str(exc)
             logger.warning("%s", msg)
@@ -596,12 +648,17 @@ def _make_financial_analysis_node(llm: Any | None = None):
     return financial_analysis_node
 
 
-def _make_transcript_analysis_node(llm: Any | None = None):
+def _make_transcript_analysis_node(
+    llm: Any | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+):
     """Build the transcript red-flag analysis LangGraph node."""
 
     def transcript_analysis_node(state: ResearchState) -> dict[str, Any]:
         ticker = state["ticker"].strip().upper()
         try:
+            _check_cancelled(cancel_event)
             raw_transcript = state.get("transcript_text")
             raw_meta = state.get("transcript_metadata")
             transcript_metadata = (
@@ -671,16 +728,21 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                 return [system_msg, human_msg]
 
             try:
+                _check_cancelled(cancel_event)
                 analysis = _invoke_structured(
                     client,
                     TranscriptAnalysis,
                     _build_messages(budgeted_transcript, strict_concise=False),
                     retry_on_token_limit=False,
                     fallback_llm=fallback_client,
+                    cancel_event=cancel_event,
                 )
+            except ResearchCancelledError:
+                raise
             except Exception as first_exc:
                 if not _is_token_limit_error(first_exc):
                     raise
+                _check_cancelled(cancel_event)
                 retry_client, bumped = _with_bumped_max_tokens(client)
                 logger.warning(
                     "transcript_analysis_node hit token limit for '%s'; retrying with "
@@ -697,7 +759,10 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                     TranscriptAnalysis,
                     _build_messages(compact_transcript, strict_concise=True),
                     fallback_llm=fallback_client,
+                    cancel_event=cancel_event,
                 )
+
+            _check_cancelled(cancel_event)
 
             audit_entries: list[str] = []
             if transcript_metadata is not None:
@@ -724,6 +789,8 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                 "transcript_metadata": transcript_metadata,
                 "audit_trail": audit_entries,
             }
+        except ResearchCancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             err_msg = f"transcript_analysis_node failed for '{ticker}': {exc}"
             logger.error("%s", err_msg)
@@ -735,12 +802,17 @@ def _make_transcript_analysis_node(llm: Any | None = None):
     return transcript_analysis_node
 
 
-def _make_thesis_synthesis_node(llm: Any | None = None):
+def _make_thesis_synthesis_node(
+    llm: Any | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+):
     """Build the final thesis pressure-test synthesis LangGraph node."""
 
     def thesis_synthesis_node(state: ResearchState) -> dict[str, Any]:
         ticker = state["ticker"].strip().upper()
         try:
+            _check_cancelled(cancel_event)
             thesis_text = (state.get("thesis_text") or "").strip()
             if state.get("halted_reason"):
                 return {
@@ -889,12 +961,15 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                 )
             )
             client, fallback_client = _resolve_llm_with_fallback(llm, stage="synthesis")
+            _check_cancelled(cancel_event)
             memo = _invoke_structured(
                 client,
                 InvestmentMemo,
                 [system_msg, human_msg],
                 fallback_llm=fallback_client,
+                cancel_event=cancel_event,
             )
+            _check_cancelled(cancel_event)
             memo_updates: dict[str, Any] = {
                 "source_filings": source_filings,
                 "transcript_metadata": transcript_metadata,
@@ -914,6 +989,8 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             if new_audit_warnings:
                 result["audit_trail"] = new_audit_warnings
             return result
+        except ResearchCancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             err_msg = f"thesis_synthesis_node failed for '{ticker}': {exc}"
             logger.error("%s", err_msg)
@@ -925,14 +1002,36 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
     return thesis_synthesis_node
 
 
-def build_research_graph(llm: Any | None = None):
+def build_research_graph(
+    llm: Any | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+):
     """Build and compile the 4-node parallel fan-out / barrier fan-in LangGraph."""
     builder = StateGraph(ResearchState)
 
-    builder.add_node("financial_analysis_node", _make_financial_analysis_node(llm))
-    builder.add_node("compute_financials_node", compute_financials_node)
-    builder.add_node("transcript_analysis_node", _make_transcript_analysis_node(llm))
-    builder.add_node("thesis_synthesis_node", _make_thesis_synthesis_node(llm))
+    def _compute_node(state: ResearchState) -> dict[str, Any]:
+        _check_cancelled(cancel_event)
+        result = compute_financials_node(state)
+        _check_cancelled(cancel_event)
+        return result
+
+    builder.add_node(
+        "financial_analysis_node",
+        _make_financial_analysis_node(llm, cancel_event=cancel_event),
+    )
+    builder.add_node(
+        "compute_financials_node",
+        compute_financials_node if cancel_event is None else _compute_node,
+    )
+    builder.add_node(
+        "transcript_analysis_node",
+        _make_transcript_analysis_node(llm, cancel_event=cancel_event),
+    )
+    builder.add_node(
+        "thesis_synthesis_node",
+        _make_thesis_synthesis_node(llm, cancel_event=cancel_event),
+    )
 
     # Fan-out from START into two parallel branches
     builder.add_edge(START, "financial_analysis_node")
@@ -979,9 +1078,11 @@ def run_research(
     extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
     on_progress: Callable[[int, str], None] | None = None,
     show_progress: bool = False,
+    cancel_event: threading.Event | None = None,
     llm: Any | None = None,
 ) -> ResearchState:
     """Execute the multi-agent research graph for ``ticker`` and return final state."""
+    _check_cancelled(cancel_event)
     normalized_ticker = ticker.strip().upper()
 
     progress_cb = on_progress
@@ -1009,6 +1110,7 @@ def run_research(
 
     preloaded_packet: dict[str, Any] | None = None
     if not has_local_fixture(normalized_ticker):
+        _check_cancelled(cancel_event)
         try:
             preloaded_packet = load_live_edgar_packet(
                 normalized_ticker,
@@ -1041,9 +1143,13 @@ def run_research(
                     "errors": [],
                 },
             )
+        except ResearchCancelledError:
+            raise
         except Exception:  # noqa: BLE001
             # Let financial_analysis_node surface unexpected ingestion errors normally.
             preloaded_packet = None
+
+    _check_cancelled(cancel_event)
 
     resolved_period: str | None = None
     alternate_periods: list[str] | None = None
@@ -1072,8 +1178,9 @@ def run_research(
         transcript_source=transcript_source,
         transcript_reference=transcript_reference,
     )
+    _check_cancelled(cancel_event)
 
-    graph = build_research_graph(llm=llm)
+    graph = build_research_graph(llm=llm, cancel_event=cancel_event)
     initial_state: ResearchState = {
         "ticker": normalized_ticker,
         "thesis_text": resolved_thesis,
@@ -1100,6 +1207,7 @@ def run_research(
 
     accumulated_state: dict[str, Any] = dict(initial_state)
     for chunk in graph.stream(initial_state, stream_mode="updates"):
+        _check_cancelled(cancel_event)
         if not isinstance(chunk, Mapping):
             continue
         for node_name, node_update in chunk.items():
@@ -1135,6 +1243,8 @@ def run_research(
                 message = f"{node_name} finished with errors: {'; '.join(str(e) for e in node_errors)}"
 
             last_pct = next_pct
+            _check_cancelled(cancel_event)
             progress_cb(next_pct, message)
 
+    _check_cancelled(cancel_event)
     return cast(ResearchState, accumulated_state)

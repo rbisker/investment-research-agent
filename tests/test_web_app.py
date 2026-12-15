@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
+from research_agent.graph import ResearchCancelledError
 from research_agent.schemas import (
     FilingAuditRecord,
     InvestmentMemo,
@@ -24,6 +26,7 @@ from research_agent.web_app import (
     LIVE_MODE_LABEL,
     SAMPLE_COMPANIES,
     SAMPLE_MODE_LABEL,
+    ActiveRunController,
     _run_research_with_console,
     build_run_research_kwargs,
     capture_console_output,
@@ -387,3 +390,91 @@ def test_extract_filing_warnings_reads_audit_trail_warnings() -> None:
         }
     )
     assert warnings == ["Latest earnings release Form 8-K has no 10-Q yet."]
+
+
+def test_active_run_controller_lifecycle() -> None:
+    controller = ActiveRunController()
+    assert controller.active is False
+    assert controller.cancel_event is None
+    assert controller.request_abort() is False
+
+    event = controller.start()
+    assert isinstance(event, threading.Event)
+    assert controller.active is True
+    assert controller.cancel_event is event
+    assert event.is_set() is False
+
+    assert controller.request_abort() is True
+    assert event.is_set() is True
+    # Repeated abort clicks while already aborting are idempotent.
+    assert controller.request_abort() is False
+
+    controller.finish()
+    assert controller.active is False
+    assert controller.cancel_event is None
+    assert controller.request_abort() is False
+
+
+def test_abort_active_run_stops_pipeline_mid_execution() -> None:
+    controller = ActiveRunController()
+    cancel_event = controller.start()
+    calls: list[str] = []
+    console_lines: list[str] = []
+    progress_events: list[tuple[int, str]] = []
+
+    sample_fin = NormalizedFinancials(
+        ticker="ACME",
+        period="Q3 2026",
+        gaap_operating_income=10.5,
+        house_adjusted_ebit=10.5,
+        house_free_cash_flow=-14.2,
+        adjustments=[],
+        accounting_red_flags=[],
+    )
+
+    class _AbortingOnFinancialLLM:
+        def with_structured_output(
+            self, schema: type[BaseModel], *, method: str | None = None
+        ) -> Any:
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    calls.append(schema.__name__)
+                    if schema is NormalizedFinancials:
+                        # Simulate user clicking the red Abort button during the run.
+                        assert controller.request_abort() is True
+                        return sample_fin
+                    raise AssertionError(
+                        f"Downstream schema {schema.__name__} should not run after abort"
+                    )
+
+            return _Runner()
+
+    # Pre-cancelled event aborts before any LLM call runs.
+    pre_cancelled = threading.Event()
+    pre_cancelled.set()
+    with pytest.raises(ResearchCancelledError):
+        _run_research_with_console(
+            console_lines.append,
+            "ACME",
+            llm=_AbortingOnFinancialLLM(),
+            cancel_event=pre_cancelled,
+        )
+    assert calls == []
+
+    # Mid-run abort raises ResearchCancelledError and skips synthesis / fallback retries.
+    with pytest.raises(ResearchCancelledError):
+        _run_research_with_console(
+            console_lines.append,
+            "ACME",
+            llm=_AbortingOnFinancialLLM(),
+            on_progress=lambda pct, msg: progress_events.append((pct, msg)),
+            cancel_event=cancel_event,
+        )
+
+    assert "NormalizedFinancials" in calls
+    assert "InvestmentMemo" not in calls
+    assert not any(pct == 100 for pct, _ in progress_events)
+
+    controller.finish()
+    assert controller.active is False
+
