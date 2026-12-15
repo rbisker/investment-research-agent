@@ -12,8 +12,14 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.8"
-      - key: DEFAULT_MODEL
+      - key: DEFAULT_MODEL_MODEL
+        value: "deepseek/deepseek-v4.1-flash-1017"
+      - key: FALLBACK_MODEL
         value: "google/gemini-4-hydrogen"
+      - key: LLM_SYNTHESIS_REASONING_EFFORT
+        value: high
+      - key: LLM_MAX_TOKENS
+        value: 20000  
       - key: OPENROUTER_API_KEY
         sync: false
       - key: SEC_EDGAR_IDENTITY
@@ -22,3 +28,5 @@ services:
         sync: false
       - key: TRANSCRIPT_PROVIDER
         value: "alpha_vantage"
+
+

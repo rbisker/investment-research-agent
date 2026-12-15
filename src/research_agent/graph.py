@@ -42,6 +42,7 @@ from research_agent.transcript_loader import (
 
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
+DEFAULT_FALLBACK_MODEL_NAME = "google/gemini-2.5-flash"
 DEFAULT_MAX_TRANSCRIPT_CHARS = 36_000
 DEFAULT_COMPACT_TRANSCRIPT_CHARS = 18_000
 DEFAULT_LLM_MAX_TOKENS = 8_192
@@ -133,6 +134,26 @@ def resolve_reasoning_effort(
             f"Invalid reasoning effort '{raw}'. Choose one of: {valid} (or 'default')."
         )
     return normalized
+
+
+def resolve_fallback_model(
+    *,
+    primary_model: str | None = None,
+    is_openrouter: bool = True,
+) -> str | None:
+    """Resolve optional fallback model slug used when the primary model/BYOK fails."""
+    explicit = os.getenv("FALLBACK_MODEL") or os.getenv("LLM_FALLBACK_MODEL")
+    if explicit is not None:
+        cleaned = explicit.strip()
+        if not cleaned or cleaned.lower() in {"none", "off", "false", "disabled"}:
+            return None
+        candidate: str | None = cleaned
+    else:
+        candidate = DEFAULT_FALLBACK_MODEL_NAME if is_openrouter else None
+
+    if candidate and primary_model and candidate.lower() == primary_model.strip().lower():
+        return None
+    return candidate
 
 
 def _get_llm(
@@ -328,7 +349,7 @@ def _with_bumped_max_tokens(
     if not isinstance(current, int) or isinstance(current, bool) or current <= 0:
         return client, None
     effective_cap = max(max_cap, current)
-    bumped = min(effective_cap, max(current * 2, current + 8_192))
+    bumped = min(effective_cap, max(int(current * 1.3), current + 5000))
     if bumped <= current:
         return client, None
     if hasattr(client, "model_copy"):
@@ -338,7 +359,7 @@ def _with_bumped_max_tokens(
     return client, None
 
 
-def _invoke_structured[TModel: BaseModel](
+def _invoke_with_token_retry[TModel: BaseModel](
     llm: Any,
     schema: type[TModel],
     messages: list[Any],
@@ -384,9 +405,81 @@ def _invoke_structured[TModel: BaseModel](
             current_client = next_client
 
 
+def _client_model_label(client: Any, default: str = "primary") -> str:
+    """Return a readable model identifier for logging."""
+    model_name = getattr(client, "model_name", None) or getattr(client, "model", None)
+    return str(model_name) if model_name else default
+
+
+def _invoke_structured[TModel: BaseModel](
+    llm: Any,
+    schema: type[TModel],
+    messages: list[Any],
+    *,
+    retry_on_token_limit: bool = True,
+    max_token_limit_retries: int = 2,
+    fallback_llm: Any | None = None,
+) -> TModel:
+    """Invoke structured output with token-limit retry and optional fallback model."""
+    try:
+        return _invoke_with_token_retry(
+            llm,
+            schema,
+            messages,
+            retry_on_token_limit=retry_on_token_limit,
+            max_token_limit_retries=max_token_limit_retries,
+        )
+    except Exception as primary_exc:
+        if fallback_llm is None:
+            raise
+        if not retry_on_token_limit and _is_token_limit_error(primary_exc):
+            # Allow caller (e.g., transcript_analysis_node) to condense oversized prompt first.
+            raise
+        logger.warning(
+            "%s primary model '%s' failed (%s); falling back to '%s'.",
+            schema.__name__,
+            _client_model_label(llm),
+            primary_exc,
+            _client_model_label(fallback_llm, "fallback"),
+        )
+        return _invoke_with_token_retry(
+            fallback_llm,
+            schema,
+            messages,
+            retry_on_token_limit=True,
+            max_token_limit_retries=max_token_limit_retries,
+        )
+
+
 def _resolve_llm(llm: Any | None, *, stage: str | None = None) -> Any:
     """Return an injected LLM or instantiate the default configured client."""
     return llm if llm is not None else _get_llm(stage=stage)
+
+
+def _resolve_llm_with_fallback(
+    llm: Any | None,
+    *,
+    stage: str | None = None,
+) -> tuple[Any, Any | None]:
+    """Return ``(primary_client, fallback_client)`` for a pipeline stage."""
+    if llm is not None:
+        return llm, getattr(llm, "fallback_llm", None)
+
+    primary = _get_llm(stage=stage)
+    base_url = (
+        getattr(primary, "openai_api_base", None)
+        or os.getenv("OPENROUTER_BASE_URL")
+        or (DEFAULT_OPENROUTER_BASE_URL if os.getenv("OPENROUTER_API_KEY") else None)
+    )
+    is_openrouter = bool(base_url and "openrouter" in str(base_url).lower())
+    primary_model = getattr(primary, "model_name", None) or getattr(primary, "model", None)
+    fallback_model = resolve_fallback_model(
+        primary_model=str(primary_model) if primary_model else None,
+        is_openrouter=is_openrouter,
+    )
+    if not fallback_model:
+        return primary, None
+    return primary, _get_llm(model=fallback_model, stage=stage)
 
 
 def _make_financial_analysis_node(llm: Any | None = None):
@@ -458,8 +551,13 @@ def _make_financial_analysis_node(llm: Any | None = None):
                     f"{documents_text}"
                 )
             )
-            client = _resolve_llm(llm, stage="financial")
-            financials = _invoke_structured(client, NormalizedFinancials, [system_msg, human_msg])
+            client, fallback_client = _resolve_llm_with_fallback(llm, stage="financial")
+            financials = _invoke_structured(
+                client,
+                NormalizedFinancials,
+                [system_msg, human_msg],
+                fallback_llm=fallback_client,
+            )
             return {
                 "financials": financials,
                 "source_filings": source_filings,
@@ -516,7 +614,7 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                     f"date={transcript_metadata.transcript_date or 'Unknown'}."
                 )
 
-            client = _resolve_llm(llm, stage="transcript")
+            client, fallback_client = _resolve_llm_with_fallback(llm, stage="transcript")
             budgeted_transcript = _prepare_transcript_for_analysis(
                 transcript_text, max_chars=DEFAULT_MAX_TRANSCRIPT_CHARS
             )
@@ -557,6 +655,7 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                     TranscriptAnalysis,
                     _build_messages(budgeted_transcript, strict_concise=False),
                     retry_on_token_limit=False,
+                    fallback_llm=fallback_client,
                 )
             except Exception as first_exc:
                 if not _is_token_limit_error(first_exc):
@@ -576,6 +675,7 @@ def _make_transcript_analysis_node(llm: Any | None = None):
                     retry_client,
                     TranscriptAnalysis,
                     _build_messages(compact_transcript, strict_concise=True),
+                    fallback_llm=fallback_client,
                 )
 
             audit_entries: list[str] = []
@@ -724,8 +824,13 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                     f"### Upstream Pipeline Errors\n{errors_block}"
                 )
             )
-            client = _resolve_llm(llm, stage="synthesis")
-            memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
+            client, fallback_client = _resolve_llm_with_fallback(llm, stage="synthesis")
+            memo = _invoke_structured(
+                client,
+                InvestmentMemo,
+                [system_msg, human_msg],
+                fallback_llm=fallback_client,
+            )
             memo_updates: dict[str, Any] = {
                 "source_filings": source_filings,
                 "transcript_metadata": transcript_metadata,

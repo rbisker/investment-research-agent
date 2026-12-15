@@ -1085,3 +1085,82 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
     assert observed_max_tokens == [8192, 16384, 32768]
 
 
+def test_fallback_model_resolution_and_byok_failover(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Option B falls back to cheaper Gemini model when primary/BYOK fails."""
+    monkeypatch.setattr(graph, "load_dotenv", lambda: None)
+    for var in (
+        "DEFAULT_MODEL",
+        "FALLBACK_MODEL",
+        "LLM_FALLBACK_MODEL",
+        "OPENROUTER_BASE_URL",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+
+    primary_fin, fallback_fin = graph._resolve_llm_with_fallback(None, stage="financial")
+    assert primary_fin.model_name == graph.DEFAULT_MODEL_NAME
+    assert fallback_fin is not None
+    assert fallback_fin.model_name == graph.DEFAULT_FALLBACK_MODEL_NAME
+    assert fallback_fin.extra_body == {"reasoning": {"effort": "low"}}
+
+    monkeypatch.setenv("FALLBACK_MODEL", "google/gemini-3-flash-preview")
+    _, custom_fallback = graph._resolve_llm_with_fallback(None, stage="synthesis")
+    assert custom_fallback is not None
+    assert custom_fallback.model_name == "google/gemini-3-flash-preview"
+    assert custom_fallback.extra_body == {"reasoning": {"effort": "medium"}}
+
+    monkeypatch.setenv("FALLBACK_MODEL", "none")
+    _, disabled_fallback = graph._resolve_llm_with_fallback(None, stage="financial")
+    assert disabled_fallback is None
+
+    monkeypatch.setenv("FALLBACK_MODEL", graph.DEFAULT_MODEL_NAME)
+    _, same_model_fallback = graph._resolve_llm_with_fallback(None, stage="financial")
+    assert same_model_fallback is None
+
+    # End-to-end failover: primary raises BYOK 429 error; fallback completes cleanly
+    sample_fin = _sample_financials()
+    sample_ta = _sample_transcript_analysis()
+    sample_memo = _sample_memo()
+
+    class _FallbackClient:
+        model_name = "google/gemini-2.5-flash"
+
+        def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    if schema is NormalizedFinancials:
+                        return sample_fin
+                    if schema is TranscriptAnalysis:
+                        return sample_ta
+                    if schema is InvestmentMemo:
+                        return sample_memo
+                    raise AssertionError(f"Unexpected schema {schema}")
+
+            return _Runner()
+
+    class _FailingPrimaryClient:
+        model_name = "google/gemini-4-hydrogen"
+        fallback_llm = _FallbackClient()
+
+        def with_structured_output(self, _schema: type[BaseModel], **_kwargs: Any) -> Any:
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    raise RuntimeError("429 BYOK rate limit exceeded; shared capacity disabled")
+
+            return _Runner()
+
+    caplog.set_level("WARNING", logger="research_agent.graph")
+    state = run_research("ACME", llm=_FailingPrimaryClient())
+
+    assert state["errors"] == []
+    assert state["financials"] is not None
+    assert state["transcript_analysis"] is not None
+    assert state["final_memo"] is not None
+    assert "falling back to 'google/gemini-2.5-flash'" in caplog.text
+
+
+
