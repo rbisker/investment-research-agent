@@ -193,6 +193,32 @@ class ThesisPillarVerdict(BaseModel):
     )
 
 
+class FilingAuditRecord(BaseModel):
+    """Provenance record for a single SEC filing ingested during research."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    form: str = Field(..., description="SEC form type (e.g., '10-Q', '8-K', '10-K').")
+    filing_date: str = Field(..., description="ISO YYYY-MM-DD date filed with the SEC.")
+    period_of_report: str | None = Field(
+        default=None,
+        description="Reporting period end date (ISO YYYY-MM-DD), if present.",
+    )
+    accession_number: str = Field(..., description="SEC EDGAR accession number.")
+    items: list[str] = Field(
+        default_factory=list,
+        description="Form item numbers covered by the filing (e.g., ['2.02', '9.01']).",
+    )
+    description: str | None = Field(
+        default=None,
+        description="Human-readable role of the filing in the research packet.",
+    )
+    sec_url: str | None = Field(
+        default=None,
+        description="SEC EDGAR filing homepage or document URL, if available.",
+    )
+
+
 class InvestmentMemo(BaseModel):
     """Final synthesized institutional research memo pressure-testing the investment thesis."""
 
@@ -227,6 +253,10 @@ class InvestmentMemo(BaseModel):
         ...,
         description="Targeted diligence questions for management or follow-up primary research.",
     )
+    source_filings: list[FilingAuditRecord] = Field(
+        default_factory=list,
+        description="Structured SEC EDGAR provenance records for all filings consumed in this memo.",
+    )
 
     @model_validator(mode="after")
     def _enforce_overall_thesis_rollup(self) -> InvestmentMemo:
@@ -247,4 +277,6 @@ class ResearchState(TypedDict):
     financials: NormalizedFinancials | None
     transcript_analysis: TranscriptAnalysis | None
     final_memo: InvestmentMemo | None
+    source_filings: NotRequired[list[FilingAuditRecord]]
+    audit_trail: NotRequired[Annotated[list[str], operator.add]]
     errors: Annotated[list[str], operator.add]

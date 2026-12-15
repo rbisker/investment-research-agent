@@ -660,8 +660,11 @@ def compute_financials_node(state: ResearchState) -> dict[str, Any]:
 
     try:
         overrides = state.get("financial_overrides")
-        normalized, _audit_trail = apply_financial_overrides(financials, overrides)
-        return {"financials": normalized}
+        normalized, audit_trail = apply_financial_overrides(financials, overrides)
+        result: dict[str, Any] = {"financials": normalized}
+        if audit_trail:
+            result["audit_trail"] = audit_trail
+        return result
     except Exception as exc:  # noqa: BLE001
         return {
             "errors": [f"compute_financials_node failed: {exc}"],

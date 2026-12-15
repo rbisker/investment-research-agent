@@ -14,6 +14,8 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from research_agent.schemas import FilingAuditRecord
+
 logger = logging.getLogger(__name__)
 
 
@@ -508,15 +510,92 @@ def _extract_exhibit_99_1_text(eightk_filing: Any) -> str:
     return _render_statement(eightk_filing)
 
 
-def _fetch_concurrent_8k_202(company: Any, tenq_filing: Any, max_chars: int = 16000) -> str:
+def _format_iso_date(value: Any) -> str | None:
+    """Format a date/datetime/string value to a string if non-empty."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    raw = str(value).strip()
+    return raw or None
+
+
+def _normalize_filing_items(raw_items: Any) -> list[str]:
+    """Normalize ``filing.items`` into a clean list of item strings."""
+    if raw_items is None:
+        return []
+    if isinstance(raw_items, str):
+        return [part.strip() for part in raw_items.split(",") if part.strip()]
+    try:
+        return [str(item).strip() for item in raw_items if str(item).strip()]
+    except TypeError:
+        return [str(raw_items).strip()] if str(raw_items).strip() else []
+
+
+def _build_filing_audit_record(
+    filing: Any,
+    *,
+    description: str,
+    form_override: str | None = None,
+    period_override: str | None = None,
+) -> FilingAuditRecord:
+    """Build a ``FilingAuditRecord`` from an ``edgartools`` ``Filing`` object."""
+    form = str(form_override or getattr(filing, "form", None) or "").strip()
+    filing_date = _format_iso_date(getattr(filing, "filing_date", None)) or ""
+    period_of_report = _format_iso_date(
+        period_override if period_override is not None else getattr(filing, "period_of_report", None)
+    )
+    accession = str(
+        getattr(filing, "accession_no", None)
+        or getattr(filing, "accession_number", None)
+        or ""
+    ).strip()
+    items = _normalize_filing_items(getattr(filing, "items", None))
+    raw_url = getattr(filing, "homepage_url", None) or getattr(filing, "filing_url", None)
+    sec_url = str(raw_url).strip() if raw_url else None
+
+    return FilingAuditRecord(
+        form=form,
+        filing_date=filing_date,
+        period_of_report=period_of_report,
+        accession_number=accession,
+        items=items,
+        description=description,
+        sec_url=sec_url,
+    )
+
+
+def _format_provenance_block(records: Sequence[FilingAuditRecord]) -> str:
+    """Format a compact SEC Filing Provenance header block for LLM context."""
+    if not records:
+        return "## SEC Filing Provenance\n- None"
+    lines = ["## SEC Filing Provenance"]
+    for rec in records:
+        items_suffix = f" | Items: {', '.join(rec.items)}" if rec.items else ""
+        desc_suffix = f" — {rec.description}" if rec.description else ""
+        lines.append(
+            f"- **{rec.form}** | Filed: `{rec.filing_date or 'Unknown'}` | "
+            f"Period: `{rec.period_of_report or 'N/A'}` | "
+            f"Accession: `{rec.accession_number or 'N/A'}`{items_suffix}{desc_suffix}"
+        )
+    return "\n".join(lines)
+
+
+def _fetch_concurrent_8k_202(
+    company: Any,
+    tenq_filing: Any,
+    max_chars: int = 16000,
+) -> tuple[str, FilingAuditRecord | None]:
     """Find the closest concurrent Item 2.02 8-K earnings release for a 10-Q."""
     try:
         eightk_filings = company.get_filings(form="8-K")
     except Exception as exc:  # noqa: BLE001
-        return f"[INFO] Unable to query Form 8-K filings: {exc}"
+        return f"[INFO] Unable to query Form 8-K filings: {exc}", None
 
     if not eightk_filings:
-        return "[INFO] No Form 8-K filings found."
+        return "[INFO] No Form 8-K filings found.", None
 
     tenq_date = _parse_date(getattr(tenq_filing, "filing_date", None))
     try:
@@ -538,23 +617,35 @@ def _fetch_concurrent_8k_202(company: Any, tenq_filing: Any, max_chars: int = 16
             candidates.append((0, filing))
 
     if not candidates:
-        return "[INFO] No concurrent Item 2.02 Form 8-K earnings release found within 45 days of the 10-Q."
+        return (
+            "[INFO] No concurrent Item 2.02 Form 8-K earnings release found within 45 days of the 10-Q.",
+            None,
+        )
 
     candidates.sort(key=lambda pair: pair[0])
     chosen_filing = candidates[0][1]
-    filing_dt_str = str(getattr(chosen_filing, "filing_date", "unknown"))
+    filing_dt_str = _format_iso_date(getattr(chosen_filing, "filing_date", None)) or "unknown"
     exhibit_text = _extract_exhibit_99_1_text(chosen_filing)
     if not exhibit_text:
         return (
-            f"[INFO] Concurrent Item 2.02 Form 8-K (filed {filing_dt_str}) had no "
-            "extractable Exhibit 99.1 text."
+            (
+                f"[INFO] Concurrent Item 2.02 Form 8-K (filed {filing_dt_str}) had no "
+                "extractable Exhibit 99.1 text."
+            ),
+            None,
         )
 
     if len(exhibit_text) > max_chars:
         exhibit_text = exhibit_text[:max_chars].strip() + "\n[Truncated]"
 
+    record = _build_filing_audit_record(
+        chosen_filing,
+        description="Concurrent earnings release (Exhibit 99.1)",
+        form_override=str(getattr(chosen_filing, "form", None) or "8-K"),
+    )
     return (
-        f"Form 8-K Item 2.02 (Filed: {filing_dt_str}) — Exhibit 99.1:\n\n{exhibit_text}"
+        f"Form 8-K Item 2.02 (Filed: {filing_dt_str}) — Exhibit 99.1:\n\n{exhibit_text}",
+        record,
     )
 
 
@@ -563,7 +654,7 @@ def load_live_edgar_packet(
     *,
     footnote_topics: Sequence[str] | None = None,
     extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Fetch the latest 10-Q, targeted footnotes, MD&A, and concurrent 8-K 2.02 from SEC EDGAR."""
     normalized_ticker = ticker.strip().upper()
     if not normalized_ticker:
@@ -583,11 +674,24 @@ def load_live_edgar_packet(
     tenq = tenq_filing.obj()
     if tenq is None:
         raw_text = _render_statement(tenq_filing)
+        period_of_report = _format_iso_date(getattr(tenq_filing, "period_of_report", None)) or ""
+        filing_date = _format_iso_date(getattr(tenq_filing, "filing_date", None)) or ""
+        fallback_record = _build_filing_audit_record(
+            tenq_filing,
+            description="Primary quarterly report (raw fallback)",
+            form_override=str(getattr(tenq_filing, "form", None) or "10-Q"),
+            period_override=period_of_report or None,
+        )
+        provenance_block = _format_provenance_block([fallback_record])
         return {
-            "filing_text": f"# {normalized_ticker} Latest 10-Q (Raw Fallback)\n\n{raw_text}",
+            "filing_text": (
+                f"# {normalized_ticker} Latest 10-Q (Raw Fallback)\n\n"
+                f"{provenance_block}\n\n{raw_text}"
+            ),
+            "source_filings": [fallback_record],
             "ticker": normalized_ticker,
-            "period_of_report": str(getattr(tenq_filing, "period_of_report", "") or ""),
-            "filing_date": str(getattr(tenq_filing, "filing_date", "") or ""),
+            "period_of_report": period_of_report,
+            "filing_date": filing_date,
             "period_basis": "Raw fallback — verify 3M vs. YTD cash flow columns",
             "cash_flow_period_basis": "UNKNOWN",
         }
@@ -615,8 +719,16 @@ def load_live_edgar_packet(
             f"### Consolidated Statements of Cash Flows\n{cash_flow_md or '[Unavailable]'}"
         )
 
-    period_of_report = str(getattr(tenq, "period_of_report", "") or getattr(tenq_filing, "period_of_report", "") or "")
-    filing_date = str(getattr(tenq, "filing_date", "") or getattr(tenq_filing, "filing_date", "") or "")
+    period_of_report = (
+        _format_iso_date(getattr(tenq, "period_of_report", None))
+        or _format_iso_date(getattr(tenq_filing, "period_of_report", None))
+        or ""
+    )
+    filing_date = (
+        _format_iso_date(getattr(tenq, "filing_date", None))
+        or _format_iso_date(getattr(tenq_filing, "filing_date", None))
+        or ""
+    )
     company_name = str(getattr(tenq, "company", "") or getattr(company, "name", "") or normalized_ticker)
 
     period_basis_label, cf_basis_code = _detect_period_basis(tenq, income_md, cash_flow_md)
@@ -633,7 +745,19 @@ def load_live_edgar_packet(
     )
 
     mda_block = _extract_mda_excerpt(tenq)
-    concurrent_8k_block = _fetch_concurrent_8k_202(company, tenq_filing)
+    concurrent_8k_block, eightk_record = _fetch_concurrent_8k_202(company, tenq_filing)
+
+    tenq_record = _build_filing_audit_record(
+        tenq_filing,
+        description="Primary quarterly report",
+        form_override=str(getattr(tenq_filing, "form", None) or "10-Q"),
+        period_override=period_of_report or None,
+    )
+    source_filings: list[FilingAuditRecord] = [tenq_record]
+    if eightk_record is not None:
+        source_filings.append(eightk_record)
+
+    provenance_block = _format_provenance_block(source_filings)
 
     sections = [
         f"# {company_name} ({normalized_ticker}) — Live SEC EDGAR Research Packet",
@@ -644,6 +768,7 @@ def load_live_edgar_packet(
             f"**Period Basis:** {period_basis_label}\n"
             f"**`cash_flow_period_basis`:** `{cf_basis_code}`"
         ),
+        provenance_block,
         f"## Item 1. Primary Financial Statements\n\n{statements_block}",
         f"## Targeted Accounting Footnotes\n\n{footnotes_block}",
         f"## Part I, Item 2 — Management's Discussion & Analysis (MD&A)\n\n{mda_block}",
@@ -652,6 +777,7 @@ def load_live_edgar_packet(
 
     return {
         "filing_text": "\n\n---\n\n".join(sections),
+        "source_filings": source_filings,
         "ticker": normalized_ticker,
         "period_of_report": period_of_report,
         "filing_date": filing_date,

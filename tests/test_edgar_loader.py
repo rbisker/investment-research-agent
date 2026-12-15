@@ -20,6 +20,7 @@ from research_agent.edgar_loader import (
 from research_agent.graph import run_research
 from research_agent.schemas import (
     AdjustmentLineItem,
+    FilingAuditRecord,
     InvestmentMemo,
     NormalizedFinancials,
 )
@@ -80,11 +81,21 @@ class _FakeTenQ:
 
 
 class _FakeTenQFiling:
-    def __init__(self, obj: Any, *, form: str = "10-Q", filing_date: str = "2026-10-30") -> None:
+    def __init__(
+        self,
+        obj: Any,
+        *,
+        form: str = "10-Q",
+        filing_date: str = "2026-10-30",
+        accession_number: str = "0000789019-26-000123",
+        homepage_url: str = "https://www.sec.gov/Archives/edgar/data/789019/000078901926000123-index.htm",
+    ) -> None:
         self._obj = obj
         self.form = form
         self.filing_date = filing_date
         self.period_of_report = "2026-09-30"
+        self.accession_number = accession_number
+        self.homepage_url = homepage_url
 
     def obj(self) -> Any:
         return self._obj
@@ -102,9 +113,22 @@ class _FakePressRelease:
 
 
 class _FakeEightKFiling:
-    def __init__(self, filing_date: str, items: list[str], release_text: str) -> None:
+    def __init__(
+        self,
+        filing_date: str,
+        items: list[str],
+        release_text: str,
+        *,
+        accession_number: str = "0000789019-26-000120",
+        period_of_report: str = "2026-10-29",
+        filing_url: str = "https://www.sec.gov/Archives/edgar/data/789019/000078901926000120-index.htm",
+    ) -> None:
+        self.form = "8-K"
         self.filing_date = filing_date
+        self.period_of_report = period_of_report
         self.items = items
+        self.accession_number = accession_number
+        self.filing_url = filing_url
         self._release_text = release_text
 
     def obj(self) -> Any:
@@ -196,27 +220,57 @@ def test_load_live_edgar_packet_attaches_concurrent_8k_and_ytd_labels(
         filing_date="2026-10-29",
         items=["2.02", "9.01"],
         release_text="Adjusted EBITDA was $140M; Non-GAAP FCF was $95M.",
+        accession_number="0000789019-26-000120",
     )
     unrelated_8k = _FakeEightKFiling(
         filing_date="2026-10-25",
         items=["5.02"],
         release_text="Director appointment.",
+        accession_number="0000789019-26-000110",
     )
-    fake_edgar = _FakeEdgarModule(fake_tenq_filing, [unrelated_8k, fake_8k])
+    stale_202_8k = _FakeEightKFiling(
+        filing_date="2026-07-28",
+        items=["2.02", "9.01"],
+        release_text="Prior quarter earnings release.",
+        accession_number="0000789019-26-000080",
+    )
+    fake_edgar = _FakeEdgarModule(fake_tenq_filing, [unrelated_8k, stale_202_8k, fake_8k])
 
     monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
     monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
 
     packet = load_live_edgar_packet("MSFT", footnote_topics=[*DEFAULT_FOOTNOTE_TOPICS, "debt"])
     text = packet["filing_text"]
+    source_filings = packet["source_filings"]
 
     assert packet["cash_flow_period_basis"] == "9M_YTD"
+    assert "## SEC Filing Provenance" in text
+    assert "0000789019-26-000123" in text
+    assert "0000789019-26-000120" in text
     assert "9M YTD Cash Flow Statement" in text
     assert "9M_YTD" in text
     assert "Liquidity and Capital Resources" in text
     assert "Adjusted EBITDA was $140M" in text
     assert "Director appointment." not in text
+    assert "Prior quarter earnings release." not in text
     assert "### Footnote [debt]:" in text
+
+    # Provenance must include only the consumed 10-Q and concurrent 2.02 8-K
+    assert len(source_filings) == 2
+    assert source_filings[0].form == "10-Q"
+    assert source_filings[0].filing_date == "2026-10-30"
+    assert source_filings[0].period_of_report == "2026-09-30"
+    assert source_filings[0].accession_number == "0000789019-26-000123"
+
+    assert source_filings[1].form == "8-K"
+    assert source_filings[1].filing_date == "2026-10-29"
+    assert source_filings[1].period_of_report == "2026-10-29"
+    assert source_filings[1].accession_number == "0000789019-26-000120"
+    assert source_filings[1].items == ["2.02", "9.01"]
+
+    recorded_accessions = {rec.accession_number for rec in source_filings}
+    assert "0000789019-26-000110" not in recorded_accessions
+    assert "0000789019-26-000080" not in recorded_accessions
 
     # Q1 standalone 3M labeling check
     q1_filing = _FakeTenQFiling(_FakeTenQ(fiscal_period="Q1", cf_label="Three Months Ended"))
@@ -232,12 +286,30 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
 ) -> None:
     captured_edgar_calls: list[dict[str, Any]] = []
 
+    expected_records = [
+        FilingAuditRecord(
+            form="10-Q",
+            filing_date="2026-10-30",
+            period_of_report="2026-09-30",
+            accession_number="0001111111-26-000010",
+            description="Primary quarterly report",
+        ),
+        FilingAuditRecord(
+            form="8-K",
+            filing_date="2026-10-29",
+            period_of_report="2026-10-29",
+            accession_number="0001111111-26-000009",
+            items=["2.02", "9.01"],
+            description="Concurrent earnings release (Exhibit 99.1)",
+        ),
+    ]
+
     def _fake_load_live_edgar_packet(
         ticker: str,
         *,
         footnote_topics: Any = None,
         extra_footnote_keywords: Any = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         captured_edgar_calls.append(
             {
                 "ticker": ticker,
@@ -245,7 +317,10 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
                 "extra_footnote_keywords": extra_footnote_keywords,
             }
         )
-        return {"filing_text": f"Live EDGAR packet for {ticker} (9M_YTD cash flows)"}
+        return {
+            "filing_text": f"Live EDGAR packet for {ticker} (9M_YTD cash flows)",
+            "source_filings": expected_records,
+        }
 
     monkeypatch.setattr(graph, "load_live_edgar_packet", _fake_load_live_edgar_packet)
 
@@ -323,6 +398,11 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
     assert state["final_memo"] is not None
     assert state["final_memo"].overall_thesis_status == "UNSPECIFIED"
     assert state["final_memo"].pillar_verdicts == []
+    assert state["source_filings"] == expected_records
+    assert state["final_memo"].source_filings == expected_records
+    assert any("0001111111-26-000010" in entry for entry in state["audit_trail"])
+    assert any("0001111111-26-000009" in entry for entry in state["audit_trail"])
+    assert "0001111111-26-000010" in mock_llm.memo_inputs[0]
     assert "Live EDGAR packet for LIVECO" in mock_llm.financial_inputs[0]
     assert "QUARTERLY TAKEAWAY MODE" in mock_llm.memo_inputs[0]
     assert "NOT PROVIDED" in mock_llm.memo_inputs[0]

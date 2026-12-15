@@ -571,6 +571,7 @@ def test_run_research_acme_parallel_compute_and_single_fan_in() -> None:
     )
 
     assert final_state["errors"] == []
+    assert final_state["source_filings"] == []
     assert final_state["financials"] is not None
     assert final_state["financials"].house_adjusted_ebit == 18.5
     assert final_state["transcript_analysis"] is not None
@@ -593,6 +594,7 @@ def test_structured_output_fallback_and_raw_json_recovery() -> None:
 
     final_state = run_research("ACME", llm=mock_llm)
     assert final_state["errors"] == []
+    assert final_state["source_filings"] == []
     assert final_state["financials"] is not None
     assert final_state["transcript_analysis"] is not None
     assert final_state["final_memo"] is not None
@@ -796,6 +798,7 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
     )
 
     assert final_state["errors"] == []
+    assert final_state["source_filings"] == []
     assert final_state["financials"] is not None
     assert final_state["financials"].house_adjusted_ebit == 18.0
     assert final_state["financials"].house_free_cash_flow == 13.5
@@ -803,6 +806,7 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
     assert final_state["financials"].extra_metrics["sbc_pct_of_revenue"] == 18.5
     assert final_state["financials"].extra_metrics["dso_delta_days"] == -0.6
     assert final_state["final_memo"] is not None
+    assert final_state["final_memo"].source_filings == []
     statuses = [v.status for v in final_state["final_memo"].pillar_verdicts]
     assert statuses == ["INTACT", "AT-RISK", "BROKEN"]
     assert final_state["final_memo"].overall_thesis_status == "BROKEN"

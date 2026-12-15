@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from research_agent.compute_financials import compute_financials_node
 from research_agent.edgar_loader import load_live_edgar_packet
 from research_agent.schemas import (
+    FilingAuditRecord,
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
@@ -161,8 +162,14 @@ def _make_financial_analysis_node(llm: Any | None = None):
         ticker = state["ticker"].strip().upper()
         try:
             skill_prompt = get_skill_prompt("non-gaap-adjustments")
+            source_filings: list[FilingAuditRecord] = []
+            audit_entries: list[str] = []
+
             if has_local_fixture(ticker):
                 documents_text = fetch_financial_documents.invoke({"ticker": ticker})
+                audit_entries.append(
+                    f"Ingested local fixture financial documents for '{ticker}'."
+                )
             else:
                 packet = load_live_edgar_packet(
                     ticker,
@@ -170,6 +177,15 @@ def _make_financial_analysis_node(llm: Any | None = None):
                     extra_footnote_keywords=state.get("extra_footnote_keywords"),
                 )
                 documents_text = packet["filing_text"]
+                raw_records = packet.get("source_filings") or []
+                source_filings = [FilingAuditRecord.model_validate(r) for r in raw_records]
+                for rec in source_filings:
+                    audit_entries.append(
+                        f"Ingested SEC {rec.form} (filed {rec.filing_date or 'Unknown'}, "
+                        f"period {rec.period_of_report or 'N/A'}, "
+                        f"accession {rec.accession_number or 'N/A'}): "
+                        f"{rec.description or 'SEC filing'}"
+                    )
 
             system_msg = SystemMessage(
                 content=(
@@ -196,10 +212,15 @@ def _make_financial_analysis_node(llm: Any | None = None):
             )
             client = _resolve_llm(llm)
             financials = _invoke_structured(client, NormalizedFinancials, [system_msg, human_msg])
-            return {"financials": financials}
+            return {
+                "financials": financials,
+                "source_filings": source_filings,
+                "audit_trail": audit_entries,
+            }
         except Exception as exc:  # noqa: BLE001
             return {
                 "financials": None,
+                "source_filings": [],
                 "errors": [f"financial_analysis_node failed for '{ticker}': {exc}"],
             }
 
@@ -311,6 +332,21 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                     "(set pillar_verdicts=[] and overall_thesis_status='UNSPECIFIED')."
                 )
 
+            source_filings = [
+                FilingAuditRecord.model_validate(rec)
+                for rec in (state.get("source_filings") or [])
+            ]
+            provenance_block = (
+                "\n".join(
+                    f"- {rec.form} | Filed: {rec.filing_date} | "
+                    f"Period: {rec.period_of_report or 'N/A'} | "
+                    f"Accession: {rec.accession_number}"
+                    for rec in source_filings
+                )
+                if source_filings
+                else "Local fixture documents (no live SEC EDGAR filings)"
+            )
+
             system_msg = SystemMessage(
                 content=(
                     f"{skill_prompt}\n\n"
@@ -321,6 +357,7 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             human_msg = HumanMessage(
                 content=(
                     f"Synthesize the InvestmentMemo for ticker '{ticker}'.\n\n"
+                    f"### SEC Filing Provenance\n{provenance_block}\n\n"
                     f"### Investment Thesis\n{thesis_section}\n\n"
                     f"### Verified NormalizedFinancials\n{financials_json}\n\n"
                     f"### TranscriptAnalysis\n{transcript_json}\n\n"
@@ -329,21 +366,15 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             )
             client = _resolve_llm(llm)
             memo = _invoke_structured(client, InvestmentMemo, [system_msg, human_msg])
+            memo_updates: dict[str, Any] = {"source_filings": source_filings}
             if not thesis_text:
-                memo = memo.model_copy(
-                    update={
-                        "pillar_verdicts": [],
-                        "overall_thesis_status": "UNSPECIFIED",
-                    }
-                )
+                memo_updates["pillar_verdicts"] = []
+                memo_updates["overall_thesis_status"] = "UNSPECIFIED"
             elif memo.pillar_verdicts:
-                memo = memo.model_copy(
-                    update={
-                        "overall_thesis_status": derive_overall_thesis_status(
-                            memo.pillar_verdicts
-                        )
-                    }
+                memo_updates["overall_thesis_status"] = derive_overall_thesis_status(
+                    memo.pillar_verdicts
                 )
+            memo = memo.model_copy(update=memo_updates)
             return {
                 "thesis_text": thesis_text,
                 "final_memo": memo,
@@ -421,6 +452,8 @@ def run_research(
         "financials": None,
         "transcript_analysis": None,
         "final_memo": None,
+        "source_filings": [],
+        "audit_trail": [],
         "errors": [],
     }
     return graph.invoke(initial_state)
