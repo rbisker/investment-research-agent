@@ -349,10 +349,14 @@ def _render_memo_tab(
         with ui.card().classes("w-full"):
             with ui.row().classes("w-full items-center justify-between"):
                 ui.label(f"{memo.ticker} — Executive Summary").classes("text-h6 font-bold")
-                ui.badge(
-                    memo.overall_thesis_status,
-                    color=_status_badge_color(memo.overall_thesis_status),
-                ).classes("text-sm px-3 py-1")
+                with ui.row().classes("items-center gap-2"):
+                    ui.label("Current Overall Thesis Status:").classes(
+                        "text-sm font-medium opacity-80"
+                    )
+                    ui.badge(
+                        memo.overall_thesis_status,
+                        color=_status_badge_color(memo.overall_thesis_status),
+                    ).classes("text-sm px-3 py-1")
             ui.label(format_filings_evaluated_label(memo)).classes(
                 "text-xs text-grey-7 mt-1"
             )
