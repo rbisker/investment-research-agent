@@ -1167,4 +1167,93 @@ def test_fallback_model_resolution_and_byok_failover(
     assert "falling back to 'google/gemini-2.5-flash'" in caplog.text
 
 
+def test_compute_financials_genuine_fcf_math_and_period_checks() -> None:
+    """Verify unconditional FCF recomputation, sign warnings, and 3M-vs-YTD guards."""
+    sbc_3m_adj = AdjustmentLineItem(
+        item_name="Stock-based compensation (3M Q3)",
+        amount_millions=340.0,
+        treatment="DEDUCTED_AS_REAL_COST",
+        rationale="SBC is a real economic cost.",
+        filing_citation="10-Q Income Statement",
+    )
+
+    # 1. Valid CRWD-like 9M YTD metrics: exact FCF and margin, zero warnings
+    valid_fin = NormalizedFinancials(
+        ticker="CRWD",
+        period="Q3 FY27",
+        gaap_operating_income=-45.0,
+        house_adjusted_ebit=-45.0,
+        house_free_cash_flow=301.852,
+        adjustments=[sbc_3m_adj],
+        accounting_red_flags=[],
+        extra_metrics={
+            "ocf_millions": 1786.381,
+            "capex_millions": -384.793,
+            "capitalized_software_millions": -75.024,
+            "sbc_millions": 1024.712,
+            "revenue_millions": 1583.419,
+            "revenue_ytd_millions": 4439.945,
+            "cash_flow_period_basis": "9M_YTD",
+        },
+    )
+    updated, audit = apply_financial_overrides(valid_fin)
+    assert audit == []
+    assert updated.house_free_cash_flow == 301.852
+    assert updated.extra_metrics["house_fcf_margin_pct"] == 6.8
+
+    # 2. Miscalculated LLM house_free_cash_flow is corrected even when overrides=None
+    wrong_fcf_fin = valid_fin.model_copy(update={"house_free_cash_flow": 999.0})
+    updated_wrong, audit_wrong = apply_financial_overrides(wrong_fcf_fin)
+    assert updated_wrong.house_free_cash_flow == 301.852
+    assert any("Recomputed house_free_cash_flow" in entry for entry in audit_wrong)
+
+    # 3. Positive capex_millions / capitalized_software_millions emit sign warnings
+    pos_cf_fin = valid_fin.model_copy(
+        update={
+            "extra_metrics": {
+                **valid_fin.extra_metrics,
+                "capex_millions": 384.793,
+                "capitalized_software_millions": 75.024,
+            }
+        }
+    )
+    _, audit_pos = apply_financial_overrides(pos_cf_fin)
+    assert any("Math check warning: capex_millions is positive" in e for e in audit_pos)
+    assert any(
+        "Math check warning: capitalized_software_millions is positive" in e
+        for e in audit_pos
+    )
+
+    # 4. 3M-vs-YTD SBC mixing emits a math check warning
+    mixed_sbc_fin = valid_fin.model_copy(
+        update={
+            "extra_metrics": {
+                **valid_fin.extra_metrics,
+                "sbc_millions": 340.0,
+            }
+        }
+    )
+    _, audit_mixed = apply_financial_overrides(mixed_sbc_fin)
+    assert any(
+        "Math check warning: cash_flow_period_basis is 9M_YTD" in e
+        and "equals 3M Income Statement SBC" in e
+        for e in audit_mixed
+    )
+
+    # 5. Missing YTD SBC avoids falling back to 3M adjustment SBC and logs a note
+    missing_sbc_metrics = {
+        k: v for k, v in valid_fin.extra_metrics.items() if k != "sbc_millions"
+    }
+    missing_sbc_fin = valid_fin.model_copy(
+        update={
+            "house_free_cash_flow": 500.0,
+            "extra_metrics": missing_sbc_metrics,
+        }
+    )
+    updated_missing, audit_missing = apply_financial_overrides(missing_sbc_fin)
+    assert updated_missing.house_free_cash_flow == 500.0
+    assert any("Math check note:" in e for e in audit_missing)
+
+
+
 

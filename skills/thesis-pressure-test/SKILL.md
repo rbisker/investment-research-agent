@@ -42,4 +42,8 @@ Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnin
      - ASC 350-40 capitalized software, SBC intensity (% of revenue), and restructuring recurrence impacts,
      - Gross margin trajectory, RPO/deferred revenue momentum, and working-capital trends (DSO, AR vs. revenue growth, unbilled receivables), and
      - Earnings call tone, guidance caveats, and evasive Q&A signals (when `TranscriptAnalysis` is present).
+     - **Cash Flow Period & Math Reconciliation Rules:**
+       - When `extra_metrics["cash_flow_period_basis"]` is `"6M_YTD"`, `"9M_YTD"`, or `"12M_YTD"`, `house_free_cash_flow` and `house_fcf_margin_pct` reflect cumulative YTD figures (`YTD OCF + YTD CapEx + YTD Capitalized Software - YTD SBC`, divided by `revenue_ytd_millions`), whereas `gaap_operating_income`, `house_adjusted_ebit`, and quarterly 8-K headline FCF/OCF figures are 3-month standalone and exclude SBC.
+       - **Never** treat a YTD `house_free_cash_flow` that is lower than a 3-month management Non-GAAP FCF headline as a calculation error or unreconciled period mismatch when `cash_flow_period_basis` is YTD and YTD SBC was deducted—explicitly note both the YTD period basis and the YTD SBC deduction alongside the 3-month pre-SBC management figure.
+       - **Do** highlight genuine math or period-mixing warnings surfaced in `[Audit]` flags or `Upstream Pipeline Errors` (such as deterministic `house_adjusted_ebit` or `house_free_cash_flow` recomputation deltas, suspected 3M-vs-YTD SBC mixing, missing `revenue_ytd_millions`, or positive CapEx/capitalized software sign anomalies).
    - Conclude with actionable `recommended_follow_up_questions` for ongoing primary diligence.

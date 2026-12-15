@@ -622,30 +622,29 @@ def apply_financial_overrides(
                 f"Programmatic override on 'house_free_cash_flow': {house_fcf} -> {new_fcf}."
             )
         house_fcf = new_fcf
-    elif any(
-        k in override_dict
-        for k in (
-            "ocf_millions",
-            "capex_millions",
-            "capitalized_software_millions",
-            "sbc_millions",
-            "sbc_ytd_millions",
-        )
-    ):
-        ocf_val = extra_metrics.get("ocf_millions")
+    elif "ocf_millions" in extra_metrics and not isinstance(extra_metrics["ocf_millions"], str):
+        ocf_val = extra_metrics["ocf_millions"]
         capex_val = extra_metrics.get("capex_millions", 0.0)
         cap_sw_val = extra_metrics.get("capitalized_software_millions", 0.0)
-        is_ytd_cf = _is_ytd_cash_flow_basis(extra_metrics.get("cash_flow_period_basis"))
-        sbc_fallback = sum(
-            (_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)),
+        cf_basis_raw = extra_metrics.get("cash_flow_period_basis")
+        is_ytd_cf = _is_ytd_cash_flow_basis(cf_basis_raw)
+        sbc_from_adjustments = sum(
+            (
+                _to_decimal(a.amount_millions, a.item_name)
+                for a in adjustments
+                if _is_sbc_item(a.item_name)
+            ),
             Decimal(0),
         )
-        sbc_val = (
-            extra_metrics.get("sbc_ytd_millions", extra_metrics.get("sbc_millions", sbc_fallback))
-            if is_ytd_cf
-            else extra_metrics.get("sbc_millions", sbc_fallback)
-        )
-        if ocf_val is not None and not isinstance(ocf_val, str):
+        has_explicit_ytd_sbc = "sbc_ytd_millions" in extra_metrics
+        has_explicit_cf_sbc = has_explicit_ytd_sbc or ("sbc_millions" in extra_metrics)
+
+        if not is_ytd_cf or has_explicit_cf_sbc:
+            sbc_val: float | Decimal = (
+                extra_metrics.get("sbc_ytd_millions", extra_metrics.get("sbc_millions", 0.0))
+                if is_ytd_cf
+                else extra_metrics.get("sbc_millions", sbc_from_adjustments)
+            )
             recomputed_fcf = recompute_house_free_cash_flow(
                 operating_cash_flow=ocf_val,
                 capex=0.0 if isinstance(capex_val, str) else capex_val,
@@ -653,10 +652,65 @@ def apply_financial_overrides(
                 capitalized_software=0.0 if isinstance(cap_sw_val, str) else cap_sw_val,
             )
             if recomputed_fcf != house_fcf:
-                audit_trail.append(
-                    f"Recomputed house_free_cash_flow from {house_fcf} to {recomputed_fcf}."
-                )
+                msg = f"Recomputed house_free_cash_flow from {house_fcf} to {recomputed_fcf}."
+                logger.warning("%s", msg)
+                audit_trail.append(msg)
             house_fcf = recomputed_fcf
+
+            # Genuine math sanity checks on extracted Cash Flow inputs
+            if (
+                not isinstance(capex_val, str)
+                and _to_decimal(capex_val, "capex_millions") > Decimal(0)
+                and "capex_millions" not in override_dict
+            ):
+                sign_msg = (
+                    f"Math check warning: capex_millions is positive (+{capex_val}M); "
+                    "verify whether this is a rare net disposal/reimbursement inflow or a sign error."
+                )
+                logger.warning("%s", sign_msg)
+                audit_trail.append(sign_msg)
+
+            if (
+                not isinstance(cap_sw_val, str)
+                and _to_decimal(cap_sw_val, "capitalized_software_millions") > Decimal(0)
+                and "capitalized_software_millions" not in override_dict
+            ):
+                sw_sign_msg = (
+                    f"Math check warning: capitalized_software_millions is positive (+{cap_sw_val}M); "
+                    "verify whether outflows were omitted as negative GAAP investing cash flows."
+                )
+                logger.warning("%s", sw_sign_msg)
+                audit_trail.append(sw_sign_msg)
+
+            if is_ytd_cf and not has_explicit_ytd_sbc and sbc_from_adjustments > Decimal(0):
+                rev_3m = extra_metrics.get("revenue_millions")
+                rev_ytd = extra_metrics.get("revenue_ytd_millions", extra_metrics.get("ytd_revenue_millions"))
+                sbc_cf_raw = extra_metrics.get("sbc_millions")
+                if (
+                    isinstance(rev_3m, (int, float))
+                    and isinstance(rev_ytd, (int, float))
+                    and rev_3m > 0
+                    and rev_ytd > rev_3m * 1.5
+                    and isinstance(sbc_cf_raw, (int, float))
+                    and abs(_to_decimal(sbc_cf_raw, "sbc_millions") - sbc_from_adjustments)
+                    <= Decimal("0.01")
+                ):
+                    mix_msg = (
+                        f"Math check warning: cash_flow_period_basis is {cf_basis_raw}, but "
+                        f"extra_metrics['sbc_millions'] ({sbc_cf_raw}M) equals 3M Income Statement SBC "
+                        f"while YTD revenue ({rev_ytd}M) > 1.5x 3M revenue ({rev_3m}M); "
+                        "verify YTD Cash Flow Statement SBC."
+                    )
+                    logger.warning("%s", mix_msg)
+                    audit_trail.append(mix_msg)
+        else:
+            missing_sbc_msg = (
+                f"Math check note: cash_flow_period_basis is {cf_basis_raw} with ocf_millions={ocf_val}M, "
+                "but no YTD Cash Flow SBC (`sbc_millions` / `sbc_ytd_millions`) was provided; "
+                "skipping FCF recomputation to avoid mixing 3M SBC with YTD OCF."
+            )
+            logger.warning("%s", missing_sbc_msg)
+            audit_trail.append(missing_sbc_msg)
 
     if "accounting_red_flags" in override_dict and isinstance(
         override_dict["accounting_red_flags"], Sequence
