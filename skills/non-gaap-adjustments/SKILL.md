@@ -48,4 +48,9 @@ Audit management-reported non-GAAP metrics (such as Adjusted EBITDA, Non-GAAP Op
      - `capitalized_software_millions` (`capitalized_software`): Signed investing cash flow (`-` for capitalized software outflows, `+` for rare net disposal inflows).
      - `sbc_millions` (`sbc`): Signed GAAP OCF non-cash reconciliation line (`+` for net SBC expense added back in OCF, `-` for rare net SBC forfeiture reversals).
      - Formula: `House FCF = operating_cash_flow + capex + capitalized_software - sbc`.
+   - **3-Month vs. Year-to-Date (6M/9M YTD) Cash Flow Basis Consistency:**
+     - In Q2 and Q3 Form 10-Q filings, the Income Statement reports 3-month standalone quarterly results while the GAAP Statement of Cash Flows often reports **6-month (6M YTD)** or **9-month (9M YTD)** cumulative figures.
+     - Always inspect column headers and check whether `OCF`, `CapEx`, `Capitalized Software Additions`, and `Cash Flow SBC` are reported on a **3-month** (`"3M"`) or **YTD** (`"6M_YTD"` / `"9M_YTD"`) basis.
+     - Compute `house_free_cash_flow` (`OCF + CapEx + Capitalized Software - SBC`) strictly from **same-period** cash flow figures—**never** mix a 3-month Income Statement/Note SBC figure with a 6-month or 9-month YTD Operating Cash Flow figure. (If only YTD cash flow figures are reported in the 10-Q Cash Flow Statement, use the matching YTD SBC figure from the Cash Flow Statement's Operating Activities reconciliation unless a standalone quarterly cash flow schedule is explicitly disclosed in the 8-K/10-Q.)
+     - Always record the cash flow period basis in `extra_metrics["cash_flow_period_basis"]` (e.g., `"3M"`, `"6M_YTD"`, or `"9M_YTD"`).
    - Every `AdjustmentLineItem` must include a precise `filing_citation` (e.g., `"10-Q Note 7 - Stock-Based Compensation"`, `"10-Q Item 2 - Non-GAAP Reconciliation Table"`).

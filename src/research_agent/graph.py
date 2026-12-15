@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
@@ -14,6 +16,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
 from research_agent.compute_financials import compute_financials_node
+from research_agent.edgar_loader import load_live_edgar_packet
 from research_agent.schemas import (
     InvestmentMemo,
     NormalizedFinancials,
@@ -23,10 +26,11 @@ from research_agent.schemas import (
 )
 from research_agent.skill_loader import get_skill_prompt
 from research_agent.tools import (
-    fetch_earnings_transcript,
     fetch_financial_documents,
     fetch_investment_thesis,
+    has_local_fixture,
 )
+from research_agent.transcript_loader import load_transcript, read_transcript_file
 
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
@@ -157,7 +161,15 @@ def _make_financial_analysis_node(llm: Any | None = None):
         ticker = state["ticker"].strip().upper()
         try:
             skill_prompt = get_skill_prompt("non-gaap-adjustments")
-            documents_text = fetch_financial_documents.invoke({"ticker": ticker})
+            if has_local_fixture(ticker):
+                documents_text = fetch_financial_documents.invoke({"ticker": ticker})
+            else:
+                packet = load_live_edgar_packet(
+                    ticker,
+                    footnote_topics=state.get("footnote_topics"),
+                    extra_footnote_keywords=state.get("extra_footnote_keywords"),
+                )
+                documents_text = packet["filing_text"]
 
             system_msg = SystemMessage(
                 content=(
@@ -200,8 +212,16 @@ def _make_transcript_analysis_node(llm: Any | None = None):
     def transcript_analysis_node(state: ResearchState) -> dict[str, Any]:
         ticker = state["ticker"].strip().upper()
         try:
+            raw_transcript = state.get("transcript_text")
+            if raw_transcript is None:
+                transcript_text = load_transcript(ticker)
+            else:
+                transcript_text = raw_transcript.strip()
+
+            if not transcript_text:
+                return {"transcript_analysis": None}
+
             skill_prompt = get_skill_prompt("earnings-red-flags")
-            transcript_text = fetch_earnings_transcript.invoke({"ticker": ticker})
 
             system_msg = SystemMessage(
                 content=(
@@ -239,7 +259,7 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
         try:
             skill_prompt = get_skill_prompt("thesis-pressure-test")
             thesis_text = (state.get("thesis_text") or "").strip()
-            if not thesis_text:
+            if not thesis_text and has_local_fixture(ticker):
                 thesis_text = fetch_investment_thesis.invoke({"ticker": ticker})
 
             financials = state.get("financials")
@@ -251,15 +271,30 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                 if financials is not None
                 else "UNAVAILABLE (financial analysis branch failed or produced no output)"
             )
-            transcript_json = (
-                transcript_analysis.model_dump_json(indent=2)
-                if transcript_analysis is not None
-                else "UNAVAILABLE (transcript analysis branch failed or produced no output)"
-            )
+            if transcript_analysis is not None:
+                transcript_json = transcript_analysis.model_dump_json(indent=2)
+            elif any("transcript_analysis_node failed" in err for err in upstream_errors):
+                transcript_json = "UNAVAILABLE (transcript analysis branch failed)"
+            else:
+                transcript_json = (
+                    "NOT PROVIDED (no earnings transcript available; synthesize strictly "
+                    "from SEC filings and verified normalized financials)"
+                )
             errors_block = (
                 "\n".join(f"- {err}" for err in upstream_errors)
                 if upstream_errors
                 else "None"
+            )
+
+            thesis_section = (
+                thesis_text
+                if thesis_text
+                else (
+                    "NOT PROVIDED — run a filing-only fundamental & accounting red-flag "
+                    "assessment. Decompose 2-3 falsifiable core financial/operational pillars "
+                    "implied by the SEC filings and earnings release, grade each pillar "
+                    "('INTACT', 'AT-RISK', or 'BROKEN'), and highlight key accounting risks."
+                )
             )
 
             system_msg = SystemMessage(
@@ -273,7 +308,7 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
             human_msg = HumanMessage(
                 content=(
                     f"Synthesize the InvestmentMemo for ticker '{ticker}'.\n\n"
-                    f"### Investment Thesis\n{thesis_text}\n\n"
+                    f"### Investment Thesis\n{thesis_section}\n\n"
                     f"### Verified NormalizedFinancials\n{financials_json}\n\n"
                     f"### TranscriptAnalysis\n{transcript_json}\n\n"
                     f"### Upstream Pipeline Errors\n{errors_block}"
@@ -331,14 +366,37 @@ def run_research(
     thesis_text: str | None = None,
     financial_overrides: dict[str, Any] | None = None,
     *,
+    transcript_text: str | None = None,
+    transcript_path: str | Path | None = None,
+    thesis_path: str | Path | None = None,
+    footnote_topics: Sequence[str] | None = None,
+    extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
     llm: Any | None = None,
 ) -> ResearchState:
     """Execute the multi-agent research graph for ``ticker`` and return final state."""
     normalized_ticker = ticker.strip().upper()
+
+    resolved_thesis = (thesis_text or "").strip()
+    if not resolved_thesis and thesis_path is not None:
+        resolved_thesis = read_transcript_file(thesis_path)
+
+    resolved_transcript = load_transcript(
+        normalized_ticker,
+        transcript_text=transcript_text,
+        transcript_path=transcript_path,
+    )
+
     graph = build_research_graph(llm=llm)
     initial_state: ResearchState = {
         "ticker": normalized_ticker,
-        "thesis_text": thesis_text or "",
+        "thesis_text": resolved_thesis,
+        "transcript_text": resolved_transcript,
+        "footnote_topics": list(footnote_topics) if footnote_topics is not None else None,
+        "extra_footnote_keywords": (
+            {str(k): list(v) for k, v in extra_footnote_keywords.items()}
+            if extra_footnote_keywords is not None
+            else None
+        ),
         "financial_overrides": financial_overrides,
         "financials": None,
         "transcript_analysis": None,

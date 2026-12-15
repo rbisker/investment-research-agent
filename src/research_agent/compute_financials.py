@@ -313,23 +313,30 @@ def reclassify_adjustment(
 
 def compute_derived_metrics(
     financials: NormalizedFinancials,
-    context_metrics: Mapping[str, float] | None = None,
-) -> dict[str, float]:
+    context_metrics: Mapping[str, float | str] | None = None,
+) -> dict[str, float | str]:
     """Compute deterministic derived financial ratios and deltas via ``Decimal``.
 
     Monetary amounts are denominated in ``$M``, margins and SBC intensity in
     percentage points (rounded half-up to 2 decimal places), DSO deltas in days
     (2 decimal places), and AR-vs-revenue growth spreads in basis points (1
     decimal place). Preserves signed values for ``ebit_adjustment_delta``,
-    ``total_allowed_addbacks``, ``total_excluded_addbacks``, and ``sbc_millions``.
+    ``total_allowed_addbacks``, ``total_excluded_addbacks``, and ``sbc_millions``,
+    as well as string metadata such as ``cash_flow_period_basis``.
     """
-    metrics: dict[str, float] = {}
+    metrics: dict[str, float | str] = {}
     for key, val in financials.extra_metrics.items():
-        metrics[key] = float(_to_decimal(val, f"extra_metrics[{key}]"))
+        if isinstance(val, str):
+            metrics[key] = val
+        else:
+            metrics[key] = float(_to_decimal(val, f"extra_metrics[{key}]"))
 
     if context_metrics:
         for key, val in context_metrics.items():
-            metrics[key] = float(_to_decimal(val, f"context_metrics[{key}]"))
+            if isinstance(val, str):
+                metrics[key] = val
+            else:
+                metrics[key] = float(_to_decimal(val, f"context_metrics[{key}]"))
 
     gaap_dec = _to_decimal(financials.gaap_operating_income, "gaap_operating_income")
     house_ebit_dec = _to_decimal(financials.house_adjusted_ebit, "house_adjusted_ebit")
@@ -469,7 +476,9 @@ def apply_financial_overrides(
     if "extra_metrics" in override_dict and isinstance(override_dict["extra_metrics"], Mapping):
         for k, v in override_dict["extra_metrics"].items():
             metric_key = str(k)
-            new_val = float(_to_decimal(v, f"extra_metrics[{metric_key}]"))
+            new_val: float | str = (
+                v if isinstance(v, str) else float(_to_decimal(v, f"extra_metrics[{metric_key}]"))
+            )
             old_val = extra_metrics.get(metric_key)
             if old_val != new_val:
                 audit_trail.append(
@@ -577,12 +586,12 @@ def apply_financial_overrides(
             "sbc_millions",
             sum((_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)), Decimal(0)),
         )
-        if ocf_val is not None:
+        if ocf_val is not None and not isinstance(ocf_val, str):
             recomputed_fcf = recompute_house_free_cash_flow(
                 operating_cash_flow=ocf_val,
-                capex=capex_val,
-                sbc=sbc_val,
-                capitalized_software=cap_sw_val,
+                capex=0.0 if isinstance(capex_val, str) else capex_val,
+                sbc=0.0 if isinstance(sbc_val, str) else sbc_val,
+                capitalized_software=0.0 if isinstance(cap_sw_val, str) else cap_sw_val,
             )
             if recomputed_fcf != house_fcf:
                 audit_trail.append(

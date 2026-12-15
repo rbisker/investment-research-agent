@@ -103,11 +103,12 @@ class NormalizedFinancials(BaseModel):
         ...,
         description="Identified accounting, working-capital, or disclosure red flags.",
     )
-    extra_metrics: dict[str, float] = Field(
+    extra_metrics: dict[str, float | str] = Field(
         default_factory=dict,
         description=(
-            "Additional filing-specific numeric KPIs such as DSO, RPO, deferred revenue, "
-            "revenue_millions, and signed GAAP Cash Flow Statement inputs (ocf_millions, "
+            "Additional filing-specific numeric KPIs and period metadata such as DSO, RPO, "
+            "deferred revenue, revenue_millions, cash_flow_period_basis ('3M', '6M_YTD', "
+            "'9M_YTD'), and signed GAAP Cash Flow Statement inputs (ocf_millions, "
             "capex_millions negative for outflows, capitalized_software_millions negative for "
             "outflows, sbc_millions positive for OCF add-back or negative for forfeiture reversals)."
         ),
@@ -234,6 +235,9 @@ class ResearchState(TypedDict):
 
     ticker: str
     thesis_text: str
+    transcript_text: NotRequired[str]
+    footnote_topics: NotRequired[list[str] | None]
+    extra_footnote_keywords: NotRequired[dict[str, list[str]] | None]
     financial_overrides: NotRequired[dict[str, Any] | None]
     financials: NormalizedFinancials | None
     transcript_analysis: TranscriptAnalysis | None

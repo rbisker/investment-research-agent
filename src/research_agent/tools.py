@@ -71,6 +71,18 @@ def _resolve_ticker_fixture_dir(
     )
 
 
+def has_local_fixture(
+    ticker: str,
+    fixtures_dir: Path | None = None,
+) -> bool:
+    """Return True if ``ticker`` maps to an existing directory under ``fixtures/``."""
+    try:
+        _resolve_ticker_fixture_dir(ticker, fixtures_dir=fixtures_dir)
+    except (FileNotFoundError, ValueError):
+        return False
+    return True
+
+
 def extract_pdf_text(file_path: Path) -> str:
     """Extract text page-by-page from a PDF file with ``[Page N]`` prefixes."""
     reader = PdfReader(str(file_path))
