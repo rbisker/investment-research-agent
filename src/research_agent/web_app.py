@@ -1,0 +1,538 @@
+"""Lightweight NiceGUI web interface for the institutional investment research agent."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from nicegui import Client, run, ui
+from nicegui.events import UploadEventArguments
+from pydantic import BaseModel
+
+from research_agent.graph import DEFAULT_MODEL_NAME, run_research
+from research_agent.schemas import InvestmentMemo, NormalizedFinancials, ResearchState
+
+load_dotenv(".env", override=False)
+
+ALLOWED_TRANSCRIPT_EXTENSIONS: tuple[str, ...] = (".md", ".txt")
+SAMPLE_MODE_LABEL = "Sample Company (Demo)"
+LIVE_MODE_LABEL = "Live SEC EDGAR Ticker"
+SAMPLE_COMPANIES: dict[str, str] = {
+    "ACME": "ACME — Acme Cloud Systems (Demo)",
+    "WIDG": "WIDG — Widget Cloud Co. (Demo)",
+}
+FIXTURE_TICKERS: tuple[str, ...] = tuple(SAMPLE_COMPANIES.keys())
+_TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-]{1,10}$")
+
+
+def decode_transcript_upload(filename: str, raw_bytes: bytes) -> tuple[str, str]:
+    """Validate and decode an uploaded ``.md`` or ``.txt`` transcript in memory."""
+    clean_name = Path(filename or "").name.strip()
+    if not clean_name:
+        raise ValueError("Uploaded file must have a valid filename.")
+
+    suffix = Path(clean_name).suffix.lower()
+    if suffix not in ALLOWED_TRANSCRIPT_EXTENSIONS:
+        allowed = ", ".join(ALLOWED_TRANSCRIPT_EXTENSIONS)
+        raise ValueError(
+            f"Unsupported transcript file extension '{suffix or '<none>'}' for "
+            f"'{clean_name}'. Only {allowed} files are accepted."
+        )
+
+    try:
+        decoded = raw_bytes.decode("utf-8").lstrip("\ufeff").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"Could not decode '{clean_name}' as valid UTF-8 text: {exc}"
+        ) from exc
+
+    if not decoded:
+        raise ValueError(f"Uploaded transcript '{clean_name}' is empty.")
+
+    return clean_name, decoded
+
+
+def is_sample_mode(source_mode: str) -> bool:
+    """Return True if ``source_mode`` selects a built-in sample company."""
+    mode = source_mode.strip().lower()
+    return mode.startswith(("sample", "fixture"))
+
+
+def resolve_target_ticker(
+    source_mode: str,
+    sample_ticker: str | None,
+    live_ticker: str | None,
+) -> str:
+    """Normalize and validate the target equity ticker from UI controls."""
+    if is_sample_mode(source_mode):
+        selected = (sample_ticker or "").strip().upper()
+        if selected not in FIXTURE_TICKERS:
+            raise ValueError(
+                f"Unknown sample company '{selected}'. Choose one of {FIXTURE_TICKERS}."
+            )
+        return selected
+
+    cleaned = (live_ticker or "").strip().upper()
+    if not cleaned:
+        raise ValueError("Please enter a ticker symbol for Live SEC EDGAR lookup.")
+    if not _TICKER_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid ticker symbol '{cleaned}'. Use 1-10 alphanumeric characters "
+            "(optionally '.' or '-')."
+        )
+    return cleaned
+
+
+def build_run_research_kwargs(
+    source_mode: str,
+    thesis_value: str | None,
+    uploaded_transcript: str | None,
+) -> dict[str, str | None]:
+    """Build ``thesis_text`` and ``transcript_text`` arguments for ``run_research``.
+
+    In Sample Company mode, ignores any stale thesis text or uploaded transcript
+    retained from an earlier Live SEC EDGAR selection so built-in sample data
+    is always used.
+    """
+    if is_sample_mode(source_mode):
+        return {"thesis_text": None, "transcript_text": None}
+    return {
+        "thesis_text": (thesis_value or "").strip() or None,
+        "transcript_text": uploaded_transcript,
+    }
+
+
+def _to_jsonable(value: Any) -> Any:
+    """Convert Pydantic models and nested structures into JSON-serializable objects."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, list):
+        return [_to_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _to_jsonable(v) for k, v in value.items()}
+    return value
+
+
+def serialize_research_state(state: ResearchState) -> str:
+    """Serialize a ``ResearchState`` dict into pretty-printed JSON."""
+    return json.dumps(_to_jsonable(dict(state)), indent=2)
+
+
+def _status_badge_color(status: str) -> str:
+    """Map thesis or pillar status strings to Quasar badge colors."""
+    return {
+        "INTACT": "positive",
+        "AT-RISK": "warning",
+        "BROKEN": "negative",
+        "UNSPECIFIED": "grey-7",
+    }.get(status, "primary")
+
+
+def _render_memo_tab(container: ui.column, memo: InvestmentMemo | None) -> None:
+    """Render the Memo & Takeaways tab contents."""
+    container.clear()
+    with container:
+        if memo is None:
+            with ui.card().classes("w-full"):
+                ui.label("No investment memo generated.").classes("text-subtitle1 text-grey")
+            return
+
+        with ui.card().classes("w-full"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label(f"{memo.ticker} — Executive Summary").classes("text-h6 font-bold")
+                ui.badge(
+                    memo.overall_thesis_status,
+                    color=_status_badge_color(memo.overall_thesis_status),
+                ).classes("text-sm px-3 py-1")
+            ui.markdown(memo.executive_summary).classes("mt-2")
+
+        with ui.card().classes("w-full"):
+            ui.label("Key Financial Takeaways").classes("text-subtitle1 font-bold")
+            if memo.key_financial_takeaways:
+                bullets = "\n".join(f"- {item}" for item in memo.key_financial_takeaways)
+                ui.markdown(bullets)
+            else:
+                ui.label("None recorded.").classes("text-grey")
+
+        with ui.card().classes("w-full"):
+            ui.label("Thesis Pillar Verdicts").classes("text-subtitle1 font-bold")
+            if not memo.pillar_verdicts:
+                ui.label(
+                    "Quarterly Takeaway Mode (no thesis pillars evaluated)."
+                ).classes("text-italic text-grey")
+            else:
+                for verdict in memo.pillar_verdicts:
+                    with ui.card().props("flat bordered").classes("w-full my-1"):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label(verdict.pillar_name).classes("font-semibold")
+                            ui.badge(
+                                verdict.status,
+                                color=_status_badge_color(verdict.status),
+                            )
+                        ui.label(f"Assumption: {verdict.original_assumption}").classes(
+                            "text-sm text-grey-7"
+                        )
+                        if verdict.supporting_evidence:
+                            ui.markdown(
+                                "**Supporting:**\n"
+                                + "\n".join(f"- {e}" for e in verdict.supporting_evidence)
+                            )
+                        if verdict.disconfirming_evidence:
+                            ui.markdown(
+                                "**Disconfirming:**\n"
+                                + "\n".join(f"- {e}" for e in verdict.disconfirming_evidence)
+                            )
+                        if verdict.citations:
+                            ui.label(
+                                "Citations: " + "; ".join(verdict.citations)
+                            ).classes("text-xs text-grey")
+
+        with ui.card().classes("w-full"):
+            ui.label("Recommended Follow-Up Questions").classes("text-subtitle1 font-bold")
+            if memo.recommended_follow_up_questions:
+                ui.markdown(
+                    "\n".join(f"- {q}" for q in memo.recommended_follow_up_questions)
+                )
+            else:
+                ui.label("None recorded.").classes("text-grey")
+
+
+def _render_financials_tab(
+    container: ui.column,
+    financials: NormalizedFinancials | None,
+) -> None:
+    """Render the House Financials tab contents."""
+    container.clear()
+    with container:
+        if financials is None:
+            with ui.card().classes("w-full"):
+                ui.label("No normalized financials available.").classes("text-subtitle1 text-grey")
+            return
+
+        cf_basis = str(financials.extra_metrics.get("cash_flow_period_basis", "3M / Standard"))
+        with ui.row().classes("w-full gap-3 flex-wrap"):
+            for title, val in (
+                ("GAAP Operating Income", f"${financials.gaap_operating_income:,.1f}M"),
+                ("House Adjusted EBIT", f"${financials.house_adjusted_ebit:,.1f}M"),
+                ("House Free Cash Flow", f"${financials.house_free_cash_flow:,.1f}M"),
+                ("Cash Flow Period Basis", cf_basis),
+            ):
+                with ui.card().classes("min-w-[180px] flex-1"):
+                    ui.label(title).classes("text-xs text-grey uppercase")
+                    ui.label(val).classes("text-h6 font-bold")
+
+        with ui.card().classes("w-full"):
+            ui.label(
+                f"Non-GAAP Adjustments ({financials.ticker} — {financials.period})"
+            ).classes("text-subtitle1 font-bold")
+            if financials.adjustments:
+                columns = [
+                    {"name": "item_name", "label": "Line Item", "field": "item_name", "align": "left"},
+                    {"name": "amount_millions", "label": "Impact ($M)", "field": "amount_millions"},
+                    {"name": "treatment", "label": "House Treatment", "field": "treatment", "align": "left"},
+                    {"name": "filing_citation", "label": "Citation", "field": "filing_citation", "align": "left"},
+                ]
+                rows = [item.model_dump() for item in financials.adjustments]
+                ui.table(columns=columns, rows=rows).classes("w-full")
+            else:
+                ui.label("No adjustments recorded.").classes("text-grey")
+
+        with ui.card().classes("w-full"):
+            ui.label("Accounting Red Flags & Derived Metrics").classes("text-subtitle1 font-bold")
+            if financials.accounting_red_flags:
+                ui.markdown(
+                    "\n".join(f"- {flag}" for flag in financials.accounting_red_flags)
+                )
+            else:
+                ui.label("No accounting red flags flagged.").classes("text-grey")
+
+            if financials.extra_metrics:
+                metrics_md = "\n".join(
+                    f"- `{k}`: `{v}`" for k, v in sorted(financials.extra_metrics.items())
+                )
+                with ui.expansion("Derived & Extra Metrics", icon="analytics").classes("w-full mt-2"):
+                    ui.markdown(metrics_md)
+
+
+def _render_audit_tab(
+    container: ui.column,
+    state: ResearchState,
+    serialized_json: str,
+    ticker: str,
+) -> None:
+    """Render the Audit & Filings tab contents."""
+    container.clear()
+    errors = state.get("errors") or []
+    source_filings = state.get("source_filings") or []
+    audit_trail = state.get("audit_trail") or []
+
+    with container:
+        if errors:
+            with ui.card().classes("w-full bg-red-1 border border-red-4"):
+                ui.label("Pipeline Errors").classes("text-subtitle1 font-bold text-negative")
+                ui.markdown("\n".join(f"- {err}" for err in errors))
+        else:
+            with ui.card().classes("w-full border border-positive"):
+                ui.label("Pipeline completed with zero errors.").classes("text-positive font-medium")
+
+        with ui.card().classes("w-full"):
+            ui.label("SEC Source Filings Provenance").classes("text-subtitle1 font-bold")
+            if source_filings:
+                columns = [
+                    {"name": "form", "label": "Form", "field": "form", "align": "left"},
+                    {"name": "filing_date", "label": "Filing Date", "field": "filing_date", "align": "left"},
+                    {"name": "period_of_report", "label": "Report Period", "field": "period_of_report", "align": "left"},
+                    {"name": "accession_number", "label": "Accession Number", "field": "accession_number", "align": "left"},
+                    {"name": "description", "label": "Description", "field": "description", "align": "left"},
+                ]
+                rows = [
+                    {
+                        "form": rec.form,
+                        "filing_date": rec.filing_date,
+                        "period_of_report": rec.period_of_report or "N/A",
+                        "accession_number": rec.accession_number,
+                        "description": rec.description or "",
+                    }
+                    for rec in source_filings
+                ]
+                ui.table(columns=columns, rows=rows).classes("w-full")
+            else:
+                ui.label("Local fixture run (no live SEC EDGAR filings fetched).").classes(
+                    "text-grey"
+                )
+
+        with ui.card().classes("w-full"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("Execution Audit Trail").classes("text-subtitle1 font-bold")
+                ui.button(
+                    "Export JSON",
+                    icon="download",
+                    on_click=lambda: ui.download(
+                        serialized_json.encode("utf-8"),
+                        filename=f"{ticker.lower()}_research_output.json",
+                        media_type="application/json",
+                    ),
+                ).props("outline size=sm")
+            if audit_trail:
+                ui.markdown("\n".join(f"- {entry}" for entry in audit_trail))
+            else:
+                ui.label("No audit entries recorded.").classes("text-grey")
+
+        with ui.expansion("Raw JSON Output", icon="code").classes("w-full"):
+            ui.code(serialized_json, language="json").classes("w-full")
+
+
+@ui.page("/")
+def research_page(client: Client) -> None:
+    """Render the main NiceGUI research dashboard."""
+    active_model = os.getenv("DEFAULT_MODEL", DEFAULT_MODEL_NAME)
+    dark_mode = ui.dark_mode()
+
+    session_upload: dict[str, str | None] = {"filename": None, "text": None}
+
+    with ui.header().classes("items-center justify-between px-4"):
+        with ui.row().classes("items-center gap-3"):
+            drawer_btn = ui.button(icon="menu").props("flat round dense color=white")
+            ui.label("Institutional Investment Research Agent").classes("text-lg font-bold")
+        with ui.row().classes("items-center gap-3"):
+            ui.badge(active_model, color="secondary").classes("text-xs px-2 py-1")
+            ui.switch("Dark Mode").bind_value(dark_mode)
+
+    with ui.left_drawer(value=True).classes("p-4 gap-3") as left_drawer:
+        drawer_btn.on_click(left_drawer.toggle)
+        ui.label("Research Controls").classes("text-subtitle1 font-bold")
+
+        source_mode = ui.radio(
+            [SAMPLE_MODE_LABEL, LIVE_MODE_LABEL],
+            value=SAMPLE_MODE_LABEL,
+        ).classes("w-full")
+
+        sample_select = ui.select(
+            options=SAMPLE_COMPANIES,
+            value="ACME",
+            label="Sample Company",
+        ).classes("w-full")
+        live_input = ui.input(
+            label="Live SEC EDGAR Ticker",
+            value="PANW",
+            placeholder="e.g. PANW, MSFT",
+        ).classes("w-full")
+
+        with ui.column().classes("w-full gap-3") as live_options_container:
+            thesis_input = ui.textarea(
+                label="Optional Investment Thesis",
+                placeholder="Optional: leave blank on Live EDGAR for Quarterly Takeaway Mode.",
+            ).props("rows=4").classes("w-full")
+
+            ui.separator()
+            ui.label("Optional Transcript (.md / .txt)").classes("text-sm font-semibold")
+
+            upload_status_label = ui.label("No transcript uploaded").classes("text-xs text-grey")
+
+            async def _handle_upload(e: UploadEventArguments) -> None:
+                try:
+                    raw_bytes = await e.file.read()
+                    filename, decoded_text = decode_transcript_upload(e.file.name, raw_bytes)
+                    session_upload["filename"] = filename
+                    session_upload["text"] = decoded_text
+                    upload_status_label.set_text(
+                        f"Loaded: {filename} ({len(decoded_text):,} chars)"
+                    )
+                    ui.notify(f"Loaded transcript '{filename}'", type="positive")
+                except ValueError as exc:
+                    session_upload["filename"] = None
+                    session_upload["text"] = None
+                    upload_status_label.set_text(f"Upload rejected: {exc}")
+                    ui.notify(str(exc), type="negative")
+
+            upload_widget = (
+                ui.upload(
+                    label="Upload .md or .txt",
+                    auto_upload=True,
+                    max_files=1,
+                    on_upload=_handle_upload,
+                )
+                .props('accept=".md,.txt"')
+                .classes("w-full")
+            )
+
+            def _clear_upload() -> None:
+                session_upload["filename"] = None
+                session_upload["text"] = None
+                upload_widget.reset()
+                upload_status_label.set_text("No transcript uploaded")
+
+            ui.button("Clear Transcript", icon="clear", on_click=_clear_upload).props(
+                "outline size=sm"
+            ).classes("w-full")
+
+        def _sync_source_inputs() -> None:
+            is_sample = is_sample_mode(str(source_mode.value))
+            sample_select.set_visibility(is_sample)
+            live_input.set_visibility(not is_sample)
+            live_options_container.set_visibility(not is_sample)
+
+        source_mode.on_value_change(lambda _e: _sync_source_inputs())
+        _sync_source_inputs()
+
+        ui.separator()
+
+        with ui.row().classes("w-full items-center gap-2"):
+            run_button = ui.button("Run Research", icon="play_arrow").classes("flex-1")
+            spinner = ui.spinner("dots", size="md")
+            spinner.set_visibility(False)
+
+        progress_bar = ui.linear_progress(value=0.0, show_value=False).classes("w-full")
+        status_label = ui.label("Ready").classes("text-xs text-grey")
+
+    with ui.column().classes("w-full p-4"):
+        with ui.tabs().classes("w-full") as tabs:
+            memo_tab = ui.tab("Memo & Takeaways", icon="summarize")
+            financials_tab = ui.tab("House Financials", icon="account_balance")
+            audit_tab = ui.tab("Audit & Filings", icon="fact_check")
+
+        with ui.tab_panels(tabs, value=memo_tab).classes("w-full"):
+            with ui.tab_panel(memo_tab):
+                memo_container = ui.column().classes("w-full gap-3")
+                _render_memo_tab(memo_container, None)
+            with ui.tab_panel(financials_tab):
+                financials_container = ui.column().classes("w-full gap-3")
+                _render_financials_tab(financials_container, None)
+            with ui.tab_panel(audit_tab):
+                audit_container = ui.column().classes("w-full gap-3")
+                with audit_container:
+                    ui.label("Run research to inspect SEC provenance and audit logs.").classes(
+                        "text-grey"
+                    )
+
+    async def _on_run_clicked() -> None:
+        try:
+            ticker = resolve_target_ticker(
+                str(source_mode.value),
+                str(sample_select.value) if sample_select.value else None,
+                str(live_input.value) if live_input.value else None,
+            )
+        except ValueError as exc:
+            ui.notify(str(exc), type="warning")
+            return
+
+        if not is_sample_mode(str(source_mode.value)):
+            live_input.set_value(ticker)
+
+        run_button.disable()
+        spinner.set_visibility(True)
+        progress_bar.set_value(0.02)
+        status_label.set_text(f"Initializing research for {ticker}...")
+
+        loop = asyncio.get_running_loop()
+
+        def _apply_progress(pct: int, msg: str) -> None:
+            if client.is_deleted or client.id not in Client.instances:
+                return
+            progress_bar.set_value(max(0.0, min(1.0, pct / 100.0)))
+            status_label.set_text(f"[{pct}%] {msg}")
+
+        def _on_progress(pct: int, msg: str) -> None:
+            if client.is_deleted or client.id not in Client.instances:
+                return
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(_apply_progress, pct, msg)
+            except RuntimeError:
+                pass
+
+        run_kwargs = build_run_research_kwargs(
+            str(source_mode.value),
+            thesis_input.value,
+            session_upload["text"],
+        )
+
+        try:
+            result_state = await run.io_bound(
+                run_research,
+                ticker,
+                thesis_text=run_kwargs["thesis_text"],
+                transcript_text=run_kwargs["transcript_text"],
+                on_progress=_on_progress,
+            )
+            if not client.is_deleted and client.id in Client.instances:
+                serialized_json = serialize_research_state(result_state)
+                _render_memo_tab(memo_container, result_state.get("final_memo"))
+                _render_financials_tab(financials_container, result_state.get("financials"))
+                _render_audit_tab(audit_container, result_state, serialized_json, ticker)
+                progress_bar.set_value(1.0)
+                status_label.set_text(f"[100%] Completed research for {ticker}")
+                ui.notify(f"Research complete for {ticker}", type="positive")
+            del result_state
+        except Exception as exc:  # noqa: BLE001
+            if not client.is_deleted and client.id in Client.instances:
+                status_label.set_text(f"Failed: {exc}")
+                ui.notify(f"Research run failed: {exc}", type="negative")
+        finally:
+            if not client.is_deleted and client.id in Client.instances:
+                spinner.set_visibility(False)
+                run_button.enable()
+            gc.collect()
+
+    run_button.on_click(_on_run_clicked)
+
+
+def main() -> None:
+    """Start the NiceGUI web interface."""
+    ui.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "8080")),
+        title="Institutional Investment Research Agent",
+        reload=False,
+        show=False,
+    )
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    main()

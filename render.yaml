@@ -2,13 +2,11 @@ services:
   - type: web
     name: investment-research-agent
     runtime: python
-    plan: starter
+    plan: free
     region: virginia
     branch: main
     autoDeploy: true
-    buildCommand: |
-      pip install --upgrade pip uv
-      uv sync --frozen --no-dev
+    buildCommand: pip install --upgrade pip uv && uv sync --frozen --no-dev
     startCommand: uv run python -m research_agent.web_app
     healthCheckPath: /
     envVars:

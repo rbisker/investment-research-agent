@@ -8,4 +8,5 @@ __all__ = [
     "skill_loader",
     "tools",
     "transcript_loader",
+    "web_app",
 ]
