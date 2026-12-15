@@ -583,6 +583,24 @@ def research_page(client: Client) -> None:
 
     session_upload: dict[str, str | None] = {"filename": None, "text": None}
 
+    ui.add_head_html(
+        """
+        <style>
+        .compact-uploader { max-width: 100%; }
+        .compact-uploader .q-uploader__header { min-height: 34px; }
+        .compact-uploader .q-uploader__list {
+            min-height: 22px !important;
+            max-height: 48px !important;
+            padding: 4px !important;
+        }
+        .single-line-btn .q-btn__content {
+            flex-wrap: nowrap !important;
+            white-space: nowrap !important;
+        }
+        </style>
+        """
+    )
+
     with ui.header().classes("items-center justify-between px-4"):
         with ui.row().classes("items-center gap-3"):
             drawer_btn = ui.button(icon="menu").props("flat round dense color=white")
@@ -591,43 +609,99 @@ def research_page(client: Client) -> None:
             ui.badge(active_model, color="secondary").classes("text-xs px-2 py-1")
             ui.switch("Dark Mode").bind_value(dark_mode)
 
-    with ui.left_drawer(value=True).classes("p-4 gap-3") as left_drawer:
+    with ui.left_drawer(value=True).classes("p-3 gap-2") as left_drawer:
         drawer_btn.on_click(left_drawer.toggle)
         ui.label("Research Controls").classes("text-subtitle1 font-bold")
 
         source_mode = ui.radio(
             [SAMPLE_MODE_LABEL, LIVE_MODE_LABEL],
             value=SAMPLE_MODE_LABEL,
-        ).classes("w-full")
+        ).props("dense").classes("w-full")
 
         sample_select = ui.select(
             options=SAMPLE_COMPANIES,
             value="ACME",
             label="Sample Company",
-        ).classes("w-full")
+        ).props("dense").classes("w-full")
         live_input = ui.input(
             label="Live SEC EDGAR Ticker",
-            value="PANW",
-            placeholder="e.g. PANW, MSFT",
-        ).classes("w-full")
+            value="",
+            placeholder="Enter US Ticker Here",
+        ).props("dense stack-label").classes("w-full")
 
-        with ui.column().classes("w-full gap-3") as live_options_container:
+        with ui.column().classes("w-full gap-2") as live_options_container:
+            thesis_editor_state: dict[str, bool] = {"auto_pop_pending": True}
+
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("Optional Investment Thesis").classes("text-sm font-bold")
+                expand_thesis_btn = (
+                    ui.button(icon="open_in_full")
+                    .props("flat dense round size=xs")
+                    .tooltip("Pop out larger thesis editor")
+                )
+
             thesis_input = ui.textarea(
-                label="Optional Investment Thesis",
                 placeholder="Optional: leave blank on Live EDGAR for Quarterly Takeaway Mode.",
-            ).props("rows=4").classes("w-full")
+            ).props("rows=2 dense outlined").classes("w-full")
 
-            ui.separator()
-            ui.label("Optional Transcript (.md / .txt)").classes("text-sm font-semibold")
-            ui.label(
-                "If no transcript is uploaded, the app will attempt to automatically "
-                "retrieve the most recent transcript via Alpha Vantage."
-            ).classes("text-xs text-grey-7")
+            with ui.dialog() as thesis_dialog, ui.card().classes("w-[720px] max-w-[92vw] p-4 gap-3"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Optional Investment Thesis").classes("text-subtitle1 font-bold")
+                    ui.button(icon="close", on_click=thesis_dialog.close).props(
+                        "flat round dense size=sm"
+                    )
+                ui.label(
+                    "Enter your falsifiable thesis pillars and break triggers "
+                    "(leave blank for Quarterly Takeaway Mode)."
+                ).classes("text-xs text-grey-7")
+                dialog_thesis_input = (
+                    ui.textarea(
+                        placeholder="e.g., Pillar 1: NDR >= 115% (breaks if < 110%)...",
+                    )
+                    .props("rows=14 outlined autofocus")
+                    .classes("w-full")
+                )
+                dialog_thesis_input.bind_value(thesis_input, "value")
+                with ui.row().classes("w-full items-center justify-end gap-2"):
+                    ui.button(
+                        "Clear",
+                        icon="clear",
+                        on_click=lambda: (
+                            thesis_input.set_value(""),
+                            thesis_editor_state.update({"auto_pop_pending": True}),
+                        ),
+                    ).props("outline dense no-caps size=sm")
+                    ui.button("Done", icon="check", on_click=thesis_dialog.close).props(
+                        "dense no-caps color=primary"
+                    )
+
+            def _open_thesis_dialog() -> None:
+                if not thesis_dialog.value:
+                    thesis_dialog.open()
+                    dialog_thesis_input.run_method("focus")
+
+            def _on_thesis_typed(e: Any) -> None:
+                val = str(getattr(e, "value", "") or "")
+                if (
+                    val.strip()
+                    and not thesis_dialog.value
+                    and thesis_editor_state["auto_pop_pending"]
+                ):
+                    thesis_editor_state["auto_pop_pending"] = False
+                    _open_thesis_dialog()
+                elif not val.strip() and not thesis_dialog.value:
+                    thesis_editor_state["auto_pop_pending"] = True
+
+            expand_thesis_btn.on_click(_open_thesis_dialog)
+            thesis_input.on_value_change(_on_thesis_typed)
+
+            ui.separator().classes("my-1")
+            ui.label("Optional Transcript (.md / .txt)").classes("text-sm font-bold")
 
             default_upload_status = (
-                "No transcript uploaded — will attempt Alpha Vantage retrieval if configured"
+                "If no transcript is uploaded, the app will attempt automatic retrieval via Alpha Vantage."
             )
-            upload_status_label = ui.label(default_upload_status).classes("text-xs text-grey")
+            upload_status_label = ui.label(default_upload_status).classes("text-xs text-grey-7")
 
             async def _handle_upload(e: UploadEventArguments) -> None:
                 try:
@@ -652,8 +726,8 @@ def research_page(client: Client) -> None:
                     max_files=1,
                     on_upload=_handle_upload,
                 )
-                .props('accept=".md,.txt"')
-                .classes("w-full")
+                .props('accept=".md,.txt" flat bordered hide-upload-btn')
+                .classes("w-full compact-uploader text-xs")
             )
 
             def _clear_upload() -> None:
@@ -663,7 +737,7 @@ def research_page(client: Client) -> None:
                 upload_status_label.set_text(default_upload_status)
 
             ui.button("Clear Transcript", icon="clear", on_click=_clear_upload).props(
-                "outline size=sm"
+                "outline dense size=sm"
             ).classes("w-full")
 
         def _sync_source_inputs() -> None:
@@ -675,11 +749,15 @@ def research_page(client: Client) -> None:
         source_mode.on_value_change(lambda _e: _sync_source_inputs())
         _sync_source_inputs()
 
-        ui.separator()
+        ui.separator().classes("my-1")
 
-        with ui.row().classes("w-full items-center gap-2"):
-            run_button = ui.button("Analyze Most Recent Quarter", icon="play_arrow").classes("flex-1")
-            spinner = ui.spinner("dots", size="md")
+        with ui.row().classes("w-full items-center gap-2 no-wrap"):
+            run_button = (
+                ui.button("Analyze Most Recent Quarter", icon="play_arrow")
+                .props("no-caps dense color=green-8")
+                .classes("flex-1 single-line-btn text-xs px-2")
+)
+            spinner = ui.spinner("dots", size="sm")
             spinner.set_visibility(False)
 
         progress_bar = ui.linear_progress(value=0.0, show_value=False).classes("w-full")
