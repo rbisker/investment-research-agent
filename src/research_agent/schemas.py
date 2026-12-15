@@ -19,15 +19,18 @@ class AdjustmentLineItem(BaseModel):
     )
     amount_millions: float = Field(
         ...,
-        description="Dollar amount of the adjustment in millions.",
+        description=(
+            "Signed pre-tax EBIT bridge impact in $M ('+' for expenses management adds "
+            "back to boost Non-GAAP EBIT, '-' for gains or expense reversals/credits)."
+        ),
     )
     treatment: Literal["ADDED_BACK", "DEDUCTED_AS_REAL_COST", "EXCLUDED"] = Field(
         ...,
         description=(
             "House accounting treatment applied to this line item: "
-            "'ADDED_BACK' for valid non-recurring items, "
-            "'DEDUCTED_AS_REAL_COST' for real economic expenses like SBC, or "
-            "'EXCLUDED' when disallowed from add-backs."
+            "'ADDED_BACK' for valid non-recurring items added to GAAP EBIT, "
+            "'DEDUCTED_AS_REAL_COST' for real economic expenses like SBC ($0 EBIT bridge impact), or "
+            "'EXCLUDED' when disallowed from add-backs ($0 EBIT bridge impact)."
         ),
     )
     rationale: str = Field(
@@ -49,15 +52,26 @@ class NormalizedFinancials(BaseModel):
     period: str = Field(..., description="Reporting period covered by the filing (e.g., 'Q3 2026').")
     gaap_operating_income: float = Field(
         ...,
-        description="Reported GAAP operating income (EBIT) in millions.",
+        description="Reported GAAP operating income (EBIT) in $M ('+' profit, '-' loss).",
     )
     house_adjusted_ebit: float = Field(
         ...,
-        description="House-normalized EBIT in millions after applying strict add-back discipline.",
+        description=(
+            "House-normalized EBIT in $M computed deterministically from gaap_operating_income "
+            "plus signed ADDED_BACK adjustments (DEDUCTED_AS_REAL_COST and EXCLUDED items "
+            "contribute $0 bridge impact)."
+        ),
     )
     house_free_cash_flow: float = Field(
         ...,
-        description="House-normalized Free Cash Flow in millions after treating SBC as a real cost.",
+        description=(
+            "House-normalized Free Cash Flow in $M under GAAP Cash Flow Statement sign "
+            "conventions: operating_cash_flow + capex + capitalized_software - sbc, where "
+            "operating_cash_flow is signed ('+' inflow, '-' outflow), capex and "
+            "capitalized_software are signed investing cash flows ('-' outflows, '+' rare "
+            "net disposal/reimbursement inflows), and sbc is the signed GAAP OCF non-cash "
+            "reconciliation line ('+' expense added back in OCF, '-' rare net forfeiture reversals)."
+        ),
     )
     adjustments: list[AdjustmentLineItem] = Field(
         ...,
@@ -69,7 +83,12 @@ class NormalizedFinancials(BaseModel):
     )
     extra_metrics: dict[str, float] = Field(
         default_factory=dict,
-        description="Additional filing-specific numeric KPIs such as DSO, RPO, or deferred revenue",
+        description=(
+            "Additional filing-specific numeric KPIs such as DSO, RPO, deferred revenue, "
+            "revenue_millions, and signed GAAP Cash Flow Statement inputs (ocf_millions, "
+            "capex_millions negative for outflows, capitalized_software_millions negative for "
+            "outflows, sbc_millions positive for OCF add-back or negative for forfeiture reversals)."
+        ),
     )
 
 

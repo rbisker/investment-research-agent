@@ -203,15 +203,22 @@ def test_recompute_ebit_and_fcf_exact_decimal_behavior() -> None:
             item_name="One-time litigation settlement",
             amount_millions=0.2,
             treatment="ADDED_BACK",
-            rationale="Truly non-recurring legal item.",
+            rationale="Truly non-recurring legal expense.",
             filing_citation="10-Q Note 12",
         ),
         AdjustmentLineItem(
             item_name="Stock-Based Compensation",
             amount_millions=15.0,
             treatment="DEDUCTED_AS_REAL_COST",
-            rationale="Real cost.",
+            rationale="Real economic cost ($0 EBIT bridge impact from GAAP EBIT).",
             filing_citation="10-Q Note 7",
+        ),
+        AdjustmentLineItem(
+            item_name="Recurring restructuring",
+            amount_millions=8.0,
+            treatment="EXCLUDED",
+            rationale="Disallowed recurring restructuring ($0 EBIT bridge impact).",
+            filing_citation="10-Q Note 9",
         ),
     ]
     # Classic float trap: 0.1 + 0.2 == 0.30000000000000004 in naive float math
@@ -219,6 +226,20 @@ def test_recompute_ebit_and_fcf_exact_decimal_behavior() -> None:
     assert ebit == 0.3
     assert repr(ebit) == "0.3"
 
+    # Negative reversal/gain credit marked ADDED_BACK reduces house_adjusted_ebit
+    credit_adjustments = [
+        *adjustments,
+        AdjustmentLineItem(
+            item_name="One-time legal insurance recovery",
+            amount_millions=-0.1,
+            treatment="ADDED_BACK",
+            rationale="Exclude non-recurring gain credit from normalized EBIT.",
+            filing_citation="10-Q Note 12",
+        ),
+    ]
+    assert recompute_house_adjusted_ebit(0.1, credit_adjustments) == 0.2
+
+    # Standard GAAP Cash Flow Statement outflows (negative CapEx & capitalized software)
     fcf = recompute_house_free_cash_flow(
         operating_cash_flow=52.0,
         capex=-4.0,
@@ -226,6 +247,50 @@ def test_recompute_ebit_and_fcf_exact_decimal_behavior() -> None:
         capitalized_software=-9.0,
     )
     assert fcf == -3.0
+
+    # Rare net asset disposal inflow (+capex) and Decimal precision
+    disposal_fcf = recompute_house_free_cash_flow(
+        operating_cash_flow=52.0,
+        capex=1.5,
+        sbc=42.0,
+        capitalized_software=-9.0,
+    )
+    assert disposal_fcf == 2.5
+
+    # Rare net SBC forfeiture reversal (negative sbc line in GAAP OCF): 50 - 4 - 5 - (-2) = 43
+    reversal_fcf = recompute_house_free_cash_flow(
+        operating_cash_flow=50.0,
+        capex=-4.0,
+        sbc=-2.0,
+        capitalized_software=-5.0,
+    )
+    assert reversal_fcf == 43.0
+
+    # Exact Decimal FCF arithmetic without float drift
+    decimal_fcf = recompute_house_free_cash_flow(
+        operating_cash_flow=0.3,
+        capex=-0.1,
+        sbc=-0.2,
+        capitalized_software=-0.1,
+    )
+    assert decimal_fcf == 0.3
+    assert repr(decimal_fcf) == "0.3"
+
+
+def test_apply_financial_overrides_signed_cash_flow_and_reversals() -> None:
+    base = _sample_financials()
+    updated, audit_trail = apply_financial_overrides(
+        base,
+        overrides={
+            "ocf_millions": 50.0,
+            "capex_millions": -4.0,
+            "capitalized_software_millions": -5.0,
+            "sbc_millions": -2.0,
+        },
+    )
+    assert updated.house_free_cash_flow == 43.0
+    assert updated.extra_metrics["sbc_millions"] == -2.0
+    assert any("house_free_cash_flow" in msg for msg in audit_trail)
 
 
 def test_enforce_house_rules_and_override_manipulation() -> None:

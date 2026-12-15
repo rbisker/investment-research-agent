@@ -167,7 +167,11 @@ def _make_financial_analysis_node(llm: Any | None = None):
                     "earnings press releases, and IR presentations when present). "
                     "Include key quantitative metrics in `extra_metrics` such as "
                     "`revenue_millions`, `dso_days`, `prior_dso_days`, `ar_yoy_pct`, "
-                    "`revenue_yoy_pct`, `rpo_yoy_pct`, and `sbc_millions` when disclosed."
+                    "`revenue_yoy_pct`, `rpo_yoy_pct`, `ocf_millions`, `capex_millions` "
+                    "(negative for outflows), `capitalized_software_millions` (negative for "
+                    "outflows), and `sbc_millions` (positive for OCF add-back, negative for "
+                    "forfeiture reversals) when disclosed, following GAAP Cash Flow Statement "
+                    "sign conventions."
                 )
             )
             human_msg = HumanMessage(

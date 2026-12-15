@@ -83,9 +83,18 @@ def recompute_house_adjusted_ebit(
 ) -> float:
     """Deterministically compute ``house_adjusted_ebit`` using ``verify_ebit_bridge``.
 
-    Only items with ``treatment == 'ADDED_BACK'`` are added back to
-    ``gaap_operating_income``. Items marked ``DEDUCTED_AS_REAL_COST`` or
-    ``EXCLUDED`` remain deducted in GAAP EBIT and contribute ``0`` add-back.
+    Uses exact ``Decimal`` arithmetic (via ``verify_ebit_bridge``) with all values
+    denominated in ``$M`` under a signed pre-tax EBIT bridge convention:
+
+    - ``gaap_operating_income``: Reported GAAP operating income (EBIT) in ``$M``
+      (``+`` operating profit, ``-`` operating loss).
+    - ``AdjustmentLineItem.amount_millions``: Signed pre-tax EBIT bridge impact
+      in ``$M`` (``+`` for expenses management adds back to increase Non-GAAP
+      EBIT, ``-`` for non-operating gains or expense reversals/credits).
+    - Only items with ``treatment == 'ADDED_BACK'`` are added to
+      ``gaap_operating_income``. Items classified as ``DEDUCTED_AS_REAL_COST``
+      or ``EXCLUDED`` contribute ``$0`` to the bridge because GAAP operating
+      income already reflects those expenses.
     """
     allowed_add_backs = [
         float(_to_decimal(item.amount_millions, f"adjustments[{idx}].amount_millions"))
@@ -106,28 +115,48 @@ def recompute_house_free_cash_flow(
     sbc: float = 0.0,
     capitalized_software: float = 0.0,
 ) -> float:
-    """Compute house Free Cash Flow using exact ``Decimal`` subtraction.
+    """Compute ``house_free_cash_flow`` in ``$M`` using exact ``Decimal`` arithmetic.
 
-    Outflow arguments (``capex``, ``sbc``, ``capitalized_software``) may be passed
-    either as positive magnitudes or negative cash-flow table values; their
-    absolute magnitudes are deducted from ``operating_cash_flow``.
+    Follows strict GAAP Cash Flow Statement sign conventions without ``abs()``
+    coercion so legitimate reversals and disposal inflows are preserved:
+
+    - ``operating_cash_flow``: Signed cash flow from operating activities in
+      ``$M`` (``+`` inflow, ``-`` outflow).
+    - ``capex``: Signed investing cash flow in ``$M`` (``-`` for capital
+      expenditure outflows, ``+`` for rare net disposal or reimbursement
+      inflows).
+    - ``capitalized_software``: Signed investing cash flow in ``$M`` (``-`` for
+      capitalized software development outflows, ``+`` for rare net disposal
+      inflows).
+    - ``sbc``: Signed GAAP OCF non-cash reconciliation line in ``$M`` (``+``
+      for net SBC expense added back in OCF, ``-`` for rare net SBC forfeiture
+      reversals).
+
+    Formula:
+        ``House FCF = operating_cash_flow + capex + capitalized_software - sbc``
     """
     ocf_dec = _to_decimal(operating_cash_flow, "operating_cash_flow")
-    capex_dec = abs(_to_decimal(capex, "capex"))
-    sbc_dec = abs(_to_decimal(sbc, "sbc"))
-    cap_sw_dec = abs(_to_decimal(capitalized_software, "capitalized_software"))
-    return float(ocf_dec - capex_dec - cap_sw_dec - sbc_dec)
+    capex_dec = _to_decimal(capex, "capex")
+    cap_sw_dec = _to_decimal(capitalized_software, "capitalized_software")
+    sbc_dec = _to_decimal(sbc, "sbc")
+    return float(ocf_dec + capex_dec + cap_sw_dec - sbc_dec)
 
 
 def enforce_house_addback_rules(
     adjustments: Sequence[AdjustmentLineItem],
 ) -> tuple[list[AdjustmentLineItem], list[str]]:
-    """Enforce mandatory house rules on LLM-extracted adjustments.
+    """Enforce mandatory house accounting rules on LLM-extracted adjustments.
 
-    - Stock-based compensation can never be ``ADDED_BACK``; it is coerced to
-      ``DEDUCTED_AS_REAL_COST``.
-    - Amortization of capitalized internal-use/development software can never
-      be ``ADDED_BACK``; it is coerced to ``EXCLUDED``.
+    Preserves each item's signed ``amount_millions`` (in ``$M``) while
+    enforcing classification discipline:
+
+    - Stock-based compensation (SBC) can never be ``ADDED_BACK``; any SBC item
+      marked ``ADDED_BACK`` is coerced to ``DEDUCTED_AS_REAL_COST``.
+    - Amortization of capitalized internal-use or development software can never
+      be ``ADDED_BACK``; any matching item marked ``ADDED_BACK`` is coerced to
+      ``EXCLUDED``.
+
+    Returns ``(validated_adjustments, audit_messages)``.
     """
     updated: list[AdjustmentLineItem] = []
     audit_log: list[str] = []
@@ -201,7 +230,14 @@ def override_adjustment_item(
     rationale: str | None = None,
     filing_citation: str | None = None,
 ) -> tuple[list[AdjustmentLineItem], list[str]]:
-    """Override fields on a matching adjustment line item and return an audit trail."""
+    """Override fields on a matching adjustment line item and return an audit trail.
+
+    Matches ``item_name`` case-insensitively (exact match first, otherwise unique
+    substring match). ``amount_millions`` uses the signed pre-tax EBIT bridge
+    convention in ``$M`` (``+`` expense add-back, ``-`` gain/reversal). Raises
+    ``KeyError`` if no item matches and ``ValueError`` if ``item_name`` is empty,
+    ambiguous, or ``treatment`` is invalid.
+    """
     updated = [AdjustmentLineItem.model_validate(item) for item in adjustments]
     idx = _find_adjustment_index(updated, item_name)
     existing = updated[idx]
@@ -257,7 +293,12 @@ def reclassify_adjustment(
     treatment: TreatmentType,
     rationale: str | None = None,
 ) -> tuple[list[AdjustmentLineItem], list[str]]:
-    """Reclassify an adjustment line item's treatment and record the audit entry."""
+    """Reclassify an adjustment item's accounting treatment and record an audit entry.
+
+    Valid treatments are ``ADDED_BACK`` (included in EBIT bridge),
+    ``DEDUCTED_AS_REAL_COST`` (``$0`` EBIT bridge impact), and ``EXCLUDED``
+    (``$0`` EBIT bridge impact). Returns ``(updated_adjustments, audit_messages)``.
+    """
     return override_adjustment_item(
         adjustments,
         item_name,
@@ -270,7 +311,14 @@ def compute_derived_metrics(
     financials: NormalizedFinancials,
     context_metrics: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
-    """Compute deterministic derived financial ratios and deltas via ``Decimal``."""
+    """Compute deterministic derived financial ratios and deltas via ``Decimal``.
+
+    Monetary amounts are denominated in ``$M``, margins and SBC intensity in
+    percentage points (rounded half-up to 2 decimal places), DSO deltas in days
+    (2 decimal places), and AR-vs-revenue growth spreads in basis points (1
+    decimal place). Preserves signed values for ``ebit_adjustment_delta``,
+    ``total_allowed_addbacks``, ``total_excluded_addbacks``, and ``sbc_millions``.
+    """
     metrics: dict[str, float] = {}
     for key, val in financials.extra_metrics.items():
         metrics[key] = float(_to_decimal(val, f"extra_metrics[{key}]"))
@@ -359,9 +407,26 @@ def apply_financial_overrides(
     *,
     enforce_house_rules: bool = True,
 ) -> tuple[NormalizedFinancials, list[str]]:
-    """Apply house rules, programmatic overrides, and deterministic EBIT/metric computation.
+    """Apply house rules, programmatic overrides, and deterministic EBIT/FCF math.
 
-    Returns ``(final_normalized_financials, audit_trail)``.
+    All monetary quantities are in ``$M`` and computed via exact ``Decimal``
+    operations:
+
+    - Recomputes ``house_adjusted_ebit`` using ``recompute_house_adjusted_ebit``
+      (signed pre-tax bridge impact on ``ADDED_BACK`` items only).
+    - When ``house_free_cash_flow`` is not explicitly overridden and any cash-flow
+      input (``ocf_millions``, ``capex_millions``,
+      ``capitalized_software_millions``, or ``sbc_millions``) is supplied in
+      ``overrides``, recomputes ``house_free_cash_flow`` via
+      ``recompute_house_free_cash_flow`` whenever ``ocf_millions`` is available
+      (either from ``overrides`` or already stored in ``extra_metrics``), using
+      GAAP Cash Flow Statement sign conventions (``+`` OCF inflows, ``-`` CapEx
+      and capitalized software investing outflows, ``+`` SBC non-cash OCF
+      add-back or ``-`` net SBC forfeiture reversal).
+
+    Returns:
+        tuple[NormalizedFinancials, list[str]]: The finalized financial model
+        and the list of human-readable audit trail messages.
     """
     model = NormalizedFinancials.model_validate(financials)
     audit_trail: list[str] = []
@@ -399,11 +464,24 @@ def apply_financial_overrides(
 
     if "extra_metrics" in override_dict and isinstance(override_dict["extra_metrics"], Mapping):
         for k, v in override_dict["extra_metrics"].items():
-            extra_metrics[str(k)] = float(_to_decimal(v, f"extra_metrics[{k}]"))
+            metric_key = str(k)
+            new_val = float(_to_decimal(v, f"extra_metrics[{metric_key}]"))
+            old_val = extra_metrics.get(metric_key)
+            if old_val != new_val:
+                audit_trail.append(
+                    f"Programmatic override on 'extra_metrics[{metric_key}]': {old_val} -> {new_val}."
+                )
+            extra_metrics[metric_key] = new_val
 
     for key in _CONTEXT_METRIC_KEYS:
         if key in override_dict and override_dict[key] is not None:
-            extra_metrics[key] = float(_to_decimal(override_dict[key], key))
+            new_val = float(_to_decimal(override_dict[key], key))
+            old_val = extra_metrics.get(key)
+            if old_val != new_val:
+                audit_trail.append(
+                    f"Programmatic override on '{key}': {old_val} -> {new_val}."
+                )
+            extra_metrics[key] = new_val
 
     adj_overrides = override_dict.get("adjustment_overrides")
     if isinstance(adj_overrides, Mapping):
@@ -486,14 +564,14 @@ def apply_financial_overrides(
         house_fcf = new_fcf
     elif any(
         k in override_dict
-        for k in ("ocf_millions", "capex_millions", "capitalized_software_millions")
+        for k in ("ocf_millions", "capex_millions", "capitalized_software_millions", "sbc_millions")
     ):
         ocf_val = extra_metrics.get("ocf_millions")
         capex_val = extra_metrics.get("capex_millions", 0.0)
         cap_sw_val = extra_metrics.get("capitalized_software_millions", 0.0)
         sbc_val = extra_metrics.get(
             "sbc_millions",
-            sum(a.amount_millions for a in adjustments if _is_sbc_item(a.item_name)),
+            sum((_to_decimal(a.amount_millions, a.item_name) for a in adjustments if _is_sbc_item(a.item_name)), Decimal("0")),
         )
         if ocf_val is not None:
             recomputed_fcf = recompute_house_free_cash_flow(
@@ -552,7 +630,13 @@ def apply_financial_overrides(
 
 
 def compute_financials_node(state: ResearchState) -> dict[str, Any]:
-    """LangGraph node that deterministically normalizes and verifies financials."""
+    """LangGraph node that deterministically normalizes and verifies financials.
+
+    Reads ``state['financials']`` and optional ``state['financial_overrides']``,
+    applies house rules, signed ``Decimal`` EBIT/FCF recomputation, and derived
+    metrics without LLM calls, and writes the validated ``NormalizedFinancials``
+    to ``state['financials']`` (or records a readable error in ``state['errors']``).
+    """
     financials = state.get("financials")
     if financials is None:
         return {

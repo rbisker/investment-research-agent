@@ -39,6 +39,13 @@ Audit management-reported non-GAAP metrics (such as Adjusted EBITDA, Non-GAAP Op
    - Always extract Days Sales Outstanding (DSO), Accounts Receivable growth vs. revenue growth, Deferred Revenue / RPO trends, and unbilled receivables into `extra_metrics` and `accounting_red_flags`.
    - Flag when Accounts Receivable grows materially faster than revenue (>500 bps divergence) or when DSO expands meaningfully QoQ/YoY, as this signals potential channel stuffing, aggressive revenue recognition, or deteriorating customer payment terms.
 
-5. **Deterministic Arithmetic & Exact Footnote Citations**
+5. **Deterministic Arithmetic, Sign Conventions & Exact Footnote Citations**
    - **Never perform mental math.** Use `verify_ebit_bridge(gaap_ebit, adjustments)` to compute and verify `house_adjusted_ebit`.
+   - **Signed Pre-Tax EBIT Bridge Convention (`$M`):** Record `AdjustmentLineItem.amount_millions` as the signed pre-tax EBIT bridge impact (`+` for expenses management adds back to boost Non-GAAP EBIT, `-` for gains or expense reversals/credits). Only `ADDED_BACK` items are added to `gaap_operating_income`; `DEDUCTED_AS_REAL_COST` and `EXCLUDED` items contribute `$0` to the bridge because GAAP operating income already reflects those expenses.
+   - **Signed GAAP Cash Flow Statement Convention (`$M`) for `house_free_cash_flow` & `extra_metrics`:** Always convert Non-GAAP FCF table magnitudes (e.g., `"Less: Purchases of Property & Equipment $4.0M"` or `"Less: CapEx $4.0M"`, `"Less: Capitalized Internal-Use Software Additions $9.0M"`) into **signed GAAP Cash Flow Statement values** before populating structured outputs (`capex_millions = -4.0`, `capitalized_software_millions = -9.0`):
+     - `ocf_millions` (`operating_cash_flow`): Signed operating cash flow (`+` inflow, `-` outflow).
+     - `capex_millions` (`capex`): Signed investing cash flow (`-` for capital expenditure outflows, `+` for rare net disposal or reimbursement inflows).
+     - `capitalized_software_millions` (`capitalized_software`): Signed investing cash flow (`-` for capitalized software outflows, `+` for rare net disposal inflows).
+     - `sbc_millions` (`sbc`): Signed GAAP OCF non-cash reconciliation line (`+` for net SBC expense added back in OCF, `-` for rare net SBC forfeiture reversals).
+     - Formula: `House FCF = operating_cash_flow + capex + capitalized_software - sbc`.
    - Every `AdjustmentLineItem` must include a precise `filing_citation` (e.g., `"10-Q Note 7 - Stock-Based Compensation"`, `"10-Q Item 2 - Non-GAAP Reconciliation Table"`).
