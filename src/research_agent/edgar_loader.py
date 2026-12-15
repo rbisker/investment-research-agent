@@ -198,6 +198,43 @@ def _parse_date(value: Any) -> date | None:
     return None
 
 
+def _derive_fiscal_quarter(
+    periodic_obj: Any,
+    period_of_report: str,
+    *,
+    is_tenk: bool = False,
+) -> str | None:
+    """Derive fiscal ``YYYYQM`` token from filing XBRL metadata and ``period_of_report``."""
+    fin = getattr(periodic_obj, "financials", None)
+    xb = getattr(fin, "xb", None) if fin is not None else None
+    entity_info = getattr(xb, "entity_info", None) if xb is not None else None
+
+    fiscal_period = ""
+    fiscal_year = ""
+    if isinstance(entity_info, Mapping):
+        fiscal_period = str(entity_info.get("fiscal_period") or "").strip().upper()
+        fiscal_year = str(
+            entity_info.get("fiscal_year_focus") or entity_info.get("fiscal_year") or ""
+        ).strip()
+
+    q_token: str | None = None
+    if is_tenk or fiscal_period == "FY":
+        q_token = "Q4"
+    elif fiscal_period in {"Q1", "Q2", "Q3", "Q4"}:
+        q_token = fiscal_period
+
+    if q_token is None:
+        return None
+
+    year_str: str | None = fiscal_year if re.fullmatch(r"20\d{2}", fiscal_year) else None
+    if year_str is None:
+        parsed = _parse_date(period_of_report)
+        if parsed is not None:
+            year_str = str(parsed.year)
+
+    return f"{year_str}{q_token}" if year_str else None
+
+
 def _detect_period_basis(
     periodic_obj: Any,
     income_md: str,
@@ -860,6 +897,7 @@ def load_live_edgar_packet(
             "ticker": normalized_ticker,
             "period_of_report": period_of_report,
             "filing_date": filing_date,
+            "fiscal_quarter": _derive_fiscal_quarter(None, period_of_report, is_tenk=is_tenk),
             "period_basis": "Raw fallback — verify 3M vs. YTD/12M cash flow columns",
             "cash_flow_period_basis": "12M_YTD" if is_tenk else "UNKNOWN",
         }
@@ -980,6 +1018,9 @@ def load_live_edgar_packet(
         "ticker": normalized_ticker,
         "period_of_report": period_of_report,
         "filing_date": filing_date,
+        "fiscal_quarter": _derive_fiscal_quarter(
+            periodic_obj, period_of_report, is_tenk=is_tenk
+        ),
         "period_basis": period_basis_label,
         "cash_flow_period_basis": cf_basis_code,
     }

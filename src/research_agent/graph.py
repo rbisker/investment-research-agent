@@ -1045,10 +1045,29 @@ def run_research(
             # Let financial_analysis_node surface unexpected ingestion errors normally.
             preloaded_packet = None
 
+    resolved_period: str | None = None
+    alternate_periods: list[str] | None = None
+    if isinstance(preloaded_packet, Mapping):
+        fiscal_q = preloaded_packet.get("fiscal_quarter")
+        report_period = preloaded_packet.get("period_of_report")
+        resolved_period = (
+            str(fiscal_q).strip()
+            if fiscal_q
+            else (str(report_period).strip() if report_period else None)
+        )
+        if (
+            report_period
+            and str(report_period).strip()
+            and str(report_period).strip() != resolved_period
+        ):
+            alternate_periods = [str(report_period).strip()]
+
     resolved_transcript, transcript_metadata = load_transcript_with_metadata(
         normalized_ticker,
         transcript_text=transcript_text,
         transcript_path=transcript_path,
+        period=resolved_period,
+        alternate_periods=alternate_periods,
         provider=transcript_provider,
         transcript_source=transcript_source,
         transcript_reference=transcript_reference,

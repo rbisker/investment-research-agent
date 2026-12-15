@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -117,45 +118,123 @@ def read_transcript_file(file_path: str | Path) -> str:
     )
 
 
+def is_render_environment() -> bool:
+    """Return True when running inside a Render deployment environment."""
+    return any(
+        bool((os.getenv(var) or "").strip())
+        for var in ("RENDER", "RENDER_SERVICE_ID", "RENDER_INSTANCE_ID")
+    )
+
+
+def should_cache_transcripts_locally(*, cache_locally: bool | None = None) -> bool:
+    """Enable local-only transcript caching when running locally outside Render.
+
+    Never caches on Render (``RENDER`` / ``RENDER_SERVICE_ID`` / ``RENDER_INSTANCE_ID``).
+    Defaults to ``False`` during ``pytest`` runs unless explicitly opted in via
+    ``cache_locally=True`` or ``TRANSCRIPT_CACHE_LOCAL=true``.
+    """
+    if is_render_environment():
+        return False
+    if cache_locally is not None:
+        return cache_locally
+    explicit = os.getenv("TRANSCRIPT_CACHE_LOCAL")
+    if explicit is not None and explicit.strip():
+        normalized = explicit.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return not os.getenv("PYTEST_CURRENT_TEST")
+
+
 class LocalTranscriptProvider:
     """Active default transcript provider reading locally downloaded files."""
 
-    def __init__(self, transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR) -> None:
+    def __init__(
+        self,
+        transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
+        *,
+        cache_dir: Path | None = None,
+    ) -> None:
         self.transcripts_dir = Path(transcripts_dir)
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else self.transcripts_dir / ".cache"
 
-    def find_transcript_path(self, ticker: str, *, period: str | None = None) -> Path | None:
-        """Locate the matching transcript file path under ``transcripts_dir``, or ``None``."""
+    @staticmethod
+    def _period_stems(
+        normalized_ticker: str,
+        periods: Sequence[str | None],
+    ) -> list[str]:
+        stems: list[str] = []
+        variants: list[str] = []
+        for raw_item in periods:
+            if not raw_item or not raw_item.strip():
+                continue
+            raw_period = raw_item.strip()
+            norm_q = _normalize_quarter(raw_period)
+            for cand in (
+                norm_q,
+                raw_period.replace(" ", "_"),
+                raw_period.replace(" ", ""),
+                raw_period,
+            ):
+                if cand and cand not in variants:
+                    variants.append(cand)
+        for p_var in variants:
+            stems.extend(
+                [
+                    f"{normalized_ticker}_{p_var}",
+                    f"{normalized_ticker.lower()}_{p_var.lower()}",
+                ]
+            )
+        return stems
+
+    def find_transcript_path(
+        self,
+        ticker: str,
+        *,
+        period: str | None = None,
+        alternate_periods: Sequence[str] | None = None,
+        include_cache: bool = False,
+    ) -> Path | None:
+        """Locate the matching transcript file path under ``transcripts_dir`` (and local cache)."""
         normalized_ticker = ticker.strip().upper()
-        if not normalized_ticker or not self.transcripts_dir.is_dir():
+        if not normalized_ticker:
             return None
 
-        stems: list[str] = []
-        if period and period.strip():
-            raw_period = period.strip()
-            period_variants = list(
-                dict.fromkeys(
-                    [
-                        raw_period.replace(" ", "_"),
-                        raw_period.replace(" ", ""),
-                        raw_period,
-                    ]
-                )
-            )
-            for p_var in period_variants:
-                stems.extend(
-                    [
-                        f"{normalized_ticker}_{p_var}",
-                        f"{normalized_ticker.lower()}_{p_var.lower()}",
-                    ]
-                )
+        period_stems = self._period_stems(
+            normalized_ticker,
+            [period, *(alternate_periods or ())],
+        )
 
-        stems.extend([normalized_ticker, normalized_ticker.lower()])
+        if self.transcripts_dir.is_dir():
+            for stem in period_stems:
+                for ext in SUPPORTED_TRANSCRIPT_EXTENSIONS:
+                    candidate = self.transcripts_dir / f"{stem}{ext}"
+                    if candidate.is_file():
+                        return candidate
 
-        for stem in stems:
-            for ext in SUPPORTED_TRANSCRIPT_EXTENSIONS:
-                candidate = self.transcripts_dir / f"{stem}{ext}"
-                if candidate.is_file():
-                    return candidate
+        if include_cache and period_stems and self.cache_dir.is_dir():
+            for stem in period_stems:
+                for ext in SUPPORTED_TRANSCRIPT_EXTENSIONS:
+                    candidate = self.cache_dir / f"{stem}{ext}"
+                    if candidate.is_file():
+                        return candidate
+
+        if self.transcripts_dir.is_dir():
+            for stem in (normalized_ticker, normalized_ticker.lower()):
+                for ext in SUPPORTED_TRANSCRIPT_EXTENSIONS:
+                    candidate = self.transcripts_dir / f"{stem}{ext}"
+                    if candidate.is_file():
+                        return candidate
+
+        if include_cache and not period_stems and self.cache_dir.is_dir():
+            cached_matches = [
+                p
+                for p in sorted(self.cache_dir.glob(f"{normalized_ticker}_*"), reverse=True)
+                if p.is_file() and p.suffix.lower() in SUPPORTED_TRANSCRIPT_EXTENSIONS
+            ]
+            if cached_matches:
+                return cached_matches[0]
         return None
 
     def fetch_transcript(self, ticker: str, *, period: str | None = None) -> str | None:
@@ -252,18 +331,27 @@ class AlphaVantageTranscriptProvider:
         header = f"# {symbol} - {quarter} Earnings Call Transcript{date_suffix}"
         return f"{header}\n\n" + "\n\n".join(blocks)
 
-    def fetch_transcript(self, ticker: str, *, period: str | None = None) -> str | None:
-        """Fetch transcript for ``ticker`` from Alpha Vantage, probing recent quarters if needed."""
+    def fetch_transcript(
+        self,
+        ticker: str,
+        *,
+        period: str | None = None,
+        alternate_periods: Sequence[str] | None = None,
+    ) -> str | None:
+        """Fetch transcript for ``ticker`` from Alpha Vantage, targeting known quarters first."""
         key = self.api_key
         normalized_ticker = ticker.strip().upper()
         if not key or not normalized_ticker:
             return None
 
-        if period and period.strip():
-            normalized_q = _normalize_quarter(period)
-            quarters = [normalized_q] if normalized_q else _recent_quarters(4)
-        else:
-            quarters = _recent_quarters(4)
+        targeted_quarters: list[str] = []
+        for raw_period in (period, *(alternate_periods or ())):
+            if raw_period and raw_period.strip():
+                normalized_q = _normalize_quarter(raw_period)
+                if normalized_q and normalized_q not in targeted_quarters:
+                    targeted_quarters.append(normalized_q)
+
+        quarters = targeted_quarters if targeted_quarters else _recent_quarters(4)
 
         for quarter in quarters:
             params = {
@@ -368,17 +456,46 @@ def _build_audit_record(
     )
 
 
+def _write_local_transcript_cache(
+    cache_dir: Path,
+    ticker: str,
+    text: str,
+    *,
+    quarter: str | None = None,
+) -> Path | None:
+    """Persist fetched transcript locally under ``cache_dir`` for offline test reuse."""
+    safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", ticker.strip().upper())
+    raw_q = (quarter or "latest").strip().upper()
+    safe_quarter = re.sub(r"[^A-Za-z0-9_-]", "_", raw_q) or "latest"
+    target_path = cache_dir / f"{safe_ticker}_{safe_quarter}.md"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(text, encoding="utf-8")
+        logger.info(
+            "Cached transcript locally for '%s' (%s) at %s",
+            safe_ticker,
+            safe_quarter,
+            target_path,
+        )
+        return target_path
+    except OSError as exc:
+        logger.debug("Failed to cache transcript to '%s': %s", target_path, exc)
+        return None
+
+
 def load_transcript_with_metadata(
     ticker: str,
     *,
     transcript_text: str | None = None,
     transcript_path: str | Path | None = None,
     period: str | None = None,
+    alternate_periods: Sequence[str] | None = None,
     transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
     fixtures_dir: Path | None = None,
     provider: str | TranscriptProvider | None = None,
     transcript_source: str | None = None,
     transcript_reference: str | None = None,
+    cache_locally: bool | None = None,
 ) -> tuple[str, TranscriptAuditRecord | None]:
     """Resolve earnings transcript text and its structured ``TranscriptAuditRecord``.
 
@@ -429,14 +546,21 @@ def load_transcript_with_metadata(
         except FileNotFoundError:
             pass
 
+    cache_enabled = should_cache_transcripts_locally(cache_locally=cache_locally)
     local_provider = LocalTranscriptProvider(transcripts_dir=transcripts_dir)
-    matched_path = local_provider.find_transcript_path(ticker, period=period)
+    matched_path = local_provider.find_transcript_path(
+        ticker,
+        period=period,
+        alternate_periods=alternate_periods,
+        include_cache=cache_enabled,
+    )
     if matched_path is not None:
         local_result = read_transcript_file(matched_path)
         if local_result:
+            is_cached_hit = local_provider.cache_dir in matched_path.parents
             record = _build_audit_record(
                 local_result,
-                source="local_file",
+                source="local_cache" if is_cached_hit else "local_file",
                 reference=str(matched_path),
                 fallback_hint=matched_path.name,
             )
@@ -448,7 +572,14 @@ def load_transcript_with_metadata(
             configured_provider = get_transcript_provider(
                 configured_name, transcripts_dir=transcripts_dir
             )
-            fetched = configured_provider.fetch_transcript(ticker, period=period)
+            if isinstance(configured_provider, AlphaVantageTranscriptProvider):
+                fetched = configured_provider.fetch_transcript(
+                    ticker,
+                    period=period,
+                    alternate_periods=alternate_periods,
+                )
+            else:
+                fetched = configured_provider.fetch_transcript(ticker, period=period)
             if fetched:
                 cleaned = fetched.strip()
                 record = _build_audit_record(
@@ -457,6 +588,21 @@ def load_transcript_with_metadata(
                     reference=f"{configured_name}:{ticker.strip().upper()}",
                     fallback_hint=period,
                 )
+                if cache_enabled and configured_name in {"alpha_vantage", "alphavantage", "av"}:
+                    cache_quarter = record.quarter or next(
+                        (
+                            q
+                            for p in (period, *(alternate_periods or ()))
+                            if p and (q := _normalize_quarter(p))
+                        ),
+                        None,
+                    )
+                    _write_local_transcript_cache(
+                        local_provider.cache_dir,
+                        ticker,
+                        cleaned,
+                        quarter=cache_quarter,
+                    )
                 return cleaned, record
     else:
         fetched = provider.fetch_transcript(ticker, period=period)
