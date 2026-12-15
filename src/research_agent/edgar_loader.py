@@ -8,7 +8,7 @@ import re
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,10 @@ from dotenv import load_dotenv
 from research_agent.schemas import FilingAuditRecord
 
 logger = logging.getLogger(__name__)
+
+
+class PendingPeriodicFilingError(RuntimeError):
+    """Raised when a recent Item 2.02 8-K lacks a corresponding filed 10-Q/10-K."""
 
 
 @dataclass(frozen=True)
@@ -195,24 +199,36 @@ def _parse_date(value: Any) -> date | None:
 
 
 def _detect_period_basis(
-    tenq: Any,
+    periodic_obj: Any,
     income_md: str,
     cash_flow_md: str,
+    *,
+    form: str = "10-Q",
 ) -> tuple[str, str]:
-    """Detect 3-month vs. 6M/9M YTD cash flow period basis from filing metadata and tables.
+    """Detect 3-month vs. 6M/9M/12M YTD cash flow period basis from filing metadata and tables.
 
     Returns ``(human_label, cash_flow_period_basis_code)``.
     """
     combined = f"{income_md}\n{cash_flow_md}".lower()
-    period_str = str(getattr(tenq, "period_of_report", "") or "")
+    period_str = str(getattr(periodic_obj, "period_of_report", "") or "")
     fiscal_period = ""
 
-    fin = getattr(tenq, "financials", None)
+    fin = getattr(periodic_obj, "financials", None)
     xb = getattr(fin, "xb", None) if fin is not None else None
     entity_info = getattr(xb, "entity_info", None) if xb is not None else None
     if isinstance(entity_info, Mapping):
         fiscal_period = str(entity_info.get("fiscal_period") or "").upper()
 
+    if form.strip().upper().startswith("10-K") or fiscal_period == "FY":
+        return (
+            (
+                "Q4 / Full-Year (Form 10-K) — 12-Month Annual Income Statement & 12-Month "
+                "Cash Flow Statement (IMPORTANT: Form 10-K reports full-year 12M figures; "
+                "use matching 12M_YTD revenue in `revenue_ytd_millions` unless standalone "
+                "Q4 schedules are explicitly disclosed in Exhibit 99.1)"
+            ),
+            "12M_YTD",
+        )
     if re.search(r"\b(9\s*months?|nine\s+months?|9m)\b", combined) or fiscal_period == "Q3":
         return (
             (
@@ -300,17 +316,19 @@ def _extract_candidate_notes(tenq: Any) -> list[tuple[str, str]]:
                 _add_candidate(title, body)
 
     if not candidates:
-        raw_item1 = _extract_item_text(tenq, "Part I", "Item 1")
-        if raw_item1:
+        raw_item = _extract_item_text(tenq, "Part I", "Item 1") or _extract_item_text(
+            tenq, "Part II", "Item 8"
+        )
+        if raw_item:
             heading_pattern = re.compile(
                 r"(?im)^(?:#+\s*)?(Note\s+\d+[^\n]{0,140})$"
             )
-            matches = list(heading_pattern.finditer(raw_item1))
+            matches = list(heading_pattern.finditer(raw_item))
             for idx, match in enumerate(matches):
                 title = match.group(1).strip()
                 start = match.start()
-                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_item1)
-                body = raw_item1[start:end].strip()
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_item)
+                body = raw_item[start:end].strip()
                 _add_candidate(title, body)
 
     return candidates
@@ -430,11 +448,25 @@ def _extract_item_text(tenq: Any, part: str, item: str) -> str:
     return ""
 
 
-def _extract_mda_excerpt(tenq: Any, max_chars: int = 12000) -> str:
-    """Extract Part I, Item 2 MD&A prioritizing liquidity and Non-GAAP tables."""
-    raw_mda = _extract_item_text(tenq, "Part I", "Item 2")
+def _extract_mda_excerpt(
+    periodic_obj: Any,
+    max_chars: int = 12000,
+    *,
+    form: str = "10-Q",
+) -> str:
+    """Extract MD&A (Part I Item 2 for 10-Q; Part II Item 7 for 10-K)."""
+    is_tenk = form.strip().upper().startswith("10-K")
+    if is_tenk:
+        raw_mda = _extract_item_text(periodic_obj, "Part II", "Item 7") or _extract_item_text(
+            periodic_obj, "Part I", "Item 2"
+        )
+        missing_label = "Part II, Item 7 (MD&A) not available in parsed 10-K."
+    else:
+        raw_mda = _extract_item_text(periodic_obj, "Part I", "Item 2")
+        missing_label = "Part I, Item 2 (MD&A) not available in parsed 10-Q."
+
     if not raw_mda:
-        return "[INFO] Part I, Item 2 (MD&A) not available in parsed 10-Q."
+        return f"[INFO] {missing_label}"
     if len(raw_mda) <= max_chars:
         return raw_mda
 
@@ -462,16 +494,30 @@ def _extract_mda_excerpt(tenq: Any, max_chars: int = 12000) -> str:
     return "\n\n".join(selected) + "\n\n[Truncated]"
 
 
+_EARNINGS_8K_ITEM_RE = re.compile(r"(?:^|\b)(?:item\s+)?2\.02(?:\b|$)", re.IGNORECASE)
+
+
+def _is_earnings_release_8k(filing: Any) -> bool:
+    """Return True only if ``filing`` is a Form 8-K covering Item 2.02 (e.g., 2.02 or 2.02 + 9.01)."""
+    form = str(getattr(filing, "form", "") or "8-K").strip().upper()
+    if form and not form.startswith("8-K"):
+        return False
+    items = _normalize_filing_items(getattr(filing, "items", None))
+    if not items:
+        return False
+    return any(_EARNINGS_8K_ITEM_RE.search(item) for item in items)
+
+
 def _filing_has_item_202(filing: Any) -> bool:
-    """Return True if an 8-K filing includes Item 2.02."""
-    items = getattr(filing, "items", None) or []
-    if isinstance(items, str):
-        return "2.02" in items
-    return any("2.02" in str(item) for item in items)
+    """Backward-compatible alias for ``_is_earnings_release_8k``."""
+    return _is_earnings_release_8k(filing)
 
 
 def _extract_exhibit_99_1_text(eightk_filing: Any) -> str:
-    """Extract Exhibit 99.1 earnings release text/tables from an Item 2.02 8-K."""
+    """Extract Exhibit 99.1 earnings release text/tables strictly from an Item 2.02 8-K."""
+    if not _is_earnings_release_8k(eightk_filing):
+        logger.debug("Skipping non-earnings 8-K (missing Item 2.02).")
+        return ""
     try:
         eightk_obj = eightk_filing.obj()
     except Exception:  # noqa: BLE001
@@ -583,43 +629,141 @@ def _format_provenance_block(records: Sequence[FilingAuditRecord]) -> str:
     return "\n".join(lines)
 
 
-def _fetch_concurrent_8k_202(
-    company: Any,
-    tenq_filing: Any,
-    max_chars: int = 16000,
-) -> tuple[str, FilingAuditRecord | None]:
-    """Find the closest concurrent Item 2.02 8-K earnings release for a 10-Q."""
+def _select_latest_periodic_filing(company: Any) -> tuple[Any, str]:
+    """Select the most recent ``10-Q`` or ``10-K`` filing (using ``10-K`` for fiscal Q4)."""
+    candidates: list[tuple[date, date, Any, str]] = []
+    for form_name in ("10-Q", "10-K"):
+        try:
+            filings = company.get_filings(form=form_name)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_filings(form=%s) failed: %s", form_name, exc)
+            continue
+        latest = filings.latest() if filings is not None else None
+        if latest is None:
+            continue
+        period_dt = _parse_date(getattr(latest, "period_of_report", None))
+        filing_dt = _parse_date(getattr(latest, "filing_date", None))
+        # Sort by period_of_report when available, falling back to filing_date
+        primary_dt = period_dt or filing_dt or date.min
+        secondary_dt = filing_dt or period_dt or date.min
+        resolved_form = str(getattr(latest, "form", None) or form_name).strip()
+        candidates.append((primary_dt, secondary_dt, latest, resolved_form))
+
+    if not candidates:
+        return None, ""
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _, _, chosen_filing, chosen_form = candidates[0]
+    return chosen_filing, chosen_form
+
+
+def _get_recent_8ks(company: Any, limit: int = 50) -> list[Any]:
+    """Fetch up to ``limit`` recent 8-K metadata entries, filtered strictly to Item 2.02 releases."""
     try:
         eightk_filings = company.get_filings(form="8-K")
     except Exception as exc:  # noqa: BLE001
-        return f"[INFO] Unable to query Form 8-K filings: {exc}", None
-
+        logger.debug("Unable to query Form 8-K filings: %s", exc)
+        return []
     if not eightk_filings:
-        return "[INFO] No Form 8-K filings found.", None
-
-    tenq_date = _parse_date(getattr(tenq_filing, "filing_date", None))
+        return []
     try:
-        recent_8ks = list(eightk_filings.head(15))
+        raw_8ks = list(eightk_filings.head(limit))
     except AttributeError:
-        recent_8ks = list(eightk_filings)[:15]
+        raw_8ks = list(eightk_filings)[:limit]
+    return [filing for filing in raw_8ks if _is_earnings_release_8k(filing)]
 
-    candidates: list[tuple[int, Any]] = []
+
+def _check_pending_periodic_filing(
+    periodic_filing: Any,
+    periodic_form: str,
+    recent_8ks: Sequence[Any],
+) -> str | None:
+    """Return a warning message if a newer Item 2.02 8-K lacks a filed 10-Q/10-K yet.
+
+    Uses only filing metadata (``items``, ``filing_date``, ``period_of_report``,
+    ``accession_no``) without downloading or parsing XBRL/exhibits.
+    """
+    periodic_filing_dt = _parse_date(getattr(periodic_filing, "filing_date", None))
+    if periodic_filing_dt is None:
+        return None
+
+    newer_unfiled_8ks: list[tuple[date, Any]] = []
     for filing in recent_8ks:
-        if not _filing_has_item_202(filing):
+        if not _is_earnings_release_8k(filing):
             continue
         filing_dt = _parse_date(getattr(filing, "filing_date", None))
-        if tenq_date is not None and filing_dt is not None:
-            delta_days = abs((tenq_date - filing_dt).days)
-            if delta_days > 45:
+        if filing_dt is not None and (filing_dt - periodic_filing_dt).days > 14:
+            newer_unfiled_8ks.append((filing_dt, filing))
+
+    if not newer_unfiled_8ks:
+        return None
+
+    newer_unfiled_8ks.sort(key=lambda pair: pair[0], reverse=True)
+    newest_dt, newest_8k = newer_unfiled_8ks[0]
+    newest_acc = str(
+        getattr(newest_8k, "accession_no", None)
+        or getattr(newest_8k, "accession_number", None)
+        or ""
+    ).strip()
+    periodic_period_str = (
+        _format_iso_date(getattr(periodic_filing, "period_of_report", None)) or "Unknown"
+    )
+    periodic_date_str = (
+        _format_iso_date(getattr(periodic_filing, "filing_date", None)) or "Unknown"
+    )
+    return (
+        f"Latest earnings release Form 8-K Item 2.02 (filed {newest_dt.isoformat()}, "
+        f"accession {newest_acc or 'N/A'}) does not yet have a corresponding Form 10-Q "
+        f"or Form 10-K filed on SEC EDGAR (most recent filed periodic report is Form "
+        f"{periodic_form} for period {periodic_period_str}, filed {periodic_date_str}). "
+        "Run terminated early to avoid mismatched quarters and LLM token usage — please "
+        "try again once the corresponding 10-Q or 10-K has been filed."
+    )
+
+
+def _fetch_concurrent_8k_202(
+    company: Any,
+    periodic_filing: Any,
+    max_chars: int = 16000,
+    *,
+    periodic_form: str = "10-Q",
+    recent_8ks: Sequence[Any] | None = None,
+) -> tuple[str, FilingAuditRecord | None, str | None]:
+    """Find the same-quarter Item 2.02 8-K for ``periodic_filing``.
+
+    Returns ``(formatted_8k_text, audit_record_or_none, pending_periodic_warning_or_none)``.
+    """
+    eightk_list = list(recent_8ks) if recent_8ks is not None else _get_recent_8ks(company)
+    if not eightk_list:
+        return "[INFO] No Form 8-K filings found.", None, None
+
+    pending_warning = _check_pending_periodic_filing(periodic_filing, periodic_form, eightk_list)
+    periodic_filing_dt = _parse_date(getattr(periodic_filing, "filing_date", None))
+    periodic_period_dt = _parse_date(getattr(periodic_filing, "period_of_report", None))
+
+    candidates: list[tuple[int, Any]] = []
+    for filing in eightk_list:
+        if not _is_earnings_release_8k(filing):
+            continue
+        filing_dt = _parse_date(getattr(filing, "filing_date", None))
+        if periodic_filing_dt is not None and filing_dt is not None:
+            signed_delta = (filing_dt - periodic_filing_dt).days
+            if signed_delta > 14 or signed_delta < -45:
                 continue
-            candidates.append((delta_days, filing))
+            if periodic_period_dt is not None and filing_dt < periodic_period_dt - timedelta(days=5):
+                continue
+            candidates.append((abs(signed_delta), filing))
         else:
             candidates.append((0, filing))
 
     if not candidates:
         return (
-            "[INFO] No concurrent Item 2.02 Form 8-K earnings release found within 45 days of the 10-Q.",
+            (
+                f"[INFO] No same-quarter Item 2.02 Form 8-K earnings release found for "
+                f"{periodic_form} (within 45 days before / 14 days after filing date)."
+            ),
             None,
+            pending_warning,
         )
 
     candidates.sort(key=lambda pair: pair[0])
@@ -633,6 +777,7 @@ def _fetch_concurrent_8k_202(
                 "extractable Exhibit 99.1 text."
             ),
             None,
+            pending_warning,
         )
 
     if len(exhibit_text) > max_chars:
@@ -646,6 +791,7 @@ def _fetch_concurrent_8k_202(
     return (
         f"Form 8-K Item 2.02 (Filed: {filing_dt_str}) — Exhibit 99.1:\n\n{exhibit_text}",
         record,
+        pending_warning,
     )
 
 
@@ -655,7 +801,12 @@ def load_live_edgar_packet(
     footnote_topics: Sequence[str] | None = None,
     extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
-    """Fetch the latest 10-Q, targeted footnotes, MD&A, and concurrent 8-K 2.02 from SEC EDGAR."""
+    """Fetch the latest 10-Q or 10-K, targeted footnotes, MD&A, and same-quarter 8-K 2.02.
+
+    Raises ``PendingPeriodicFilingError`` before parsing statements, footnotes, or
+    exhibits if a newer Item 2.02 Form 8-K exists whose corresponding 10-Q/10-K has
+    not been filed on SEC EDGAR yet.
+    """
     normalized_ticker = ticker.strip().upper()
     if not normalized_ticker:
         raise ValueError("Ticker symbol must be a non-empty string.")
@@ -664,77 +815,113 @@ def load_live_edgar_packet(
     edgar = _import_edgar()
 
     company = edgar.Company(normalized_ticker)
-    filings_10q = company.get_filings(form="10-Q")
-    tenq_filing = filings_10q.latest() if filings_10q is not None else None
-    if tenq_filing is None:
+    periodic_filing, periodic_form = _select_latest_periodic_filing(company)
+    if periodic_filing is None:
         raise FileNotFoundError(
-            f"No Form 10-Q filings found on SEC EDGAR for ticker '{normalized_ticker}'."
+            f"No Form 10-Q or Form 10-K filings found on SEC EDGAR for ticker '{normalized_ticker}'."
         )
 
-    tenq = tenq_filing.obj()
-    if tenq is None:
-        raw_text = _render_statement(tenq_filing)
-        period_of_report = _format_iso_date(getattr(tenq_filing, "period_of_report", None)) or ""
-        filing_date = _format_iso_date(getattr(tenq_filing, "filing_date", None)) or ""
+    recent_8ks = _get_recent_8ks(company)
+    pending_warning = _check_pending_periodic_filing(periodic_filing, periodic_form, recent_8ks)
+    if pending_warning is not None:
+        logger.warning("%s", pending_warning)
+        raise PendingPeriodicFilingError(pending_warning)
+
+    is_tenk = periodic_form.upper().startswith("10-K")
+    report_desc = "Primary annual report" if is_tenk else "Primary quarterly report"
+
+    periodic_obj = periodic_filing.obj()
+    if periodic_obj is None:
+        raw_text = _render_statement(periodic_filing)
+        period_of_report = _format_iso_date(getattr(periodic_filing, "period_of_report", None)) or ""
+        filing_date = _format_iso_date(getattr(periodic_filing, "filing_date", None)) or ""
         fallback_record = _build_filing_audit_record(
-            tenq_filing,
-            description="Primary quarterly report (raw fallback)",
-            form_override=str(getattr(tenq_filing, "form", None) or "10-Q"),
+            periodic_filing,
+            description=f"{report_desc} (raw fallback)",
+            form_override=periodic_form,
             period_override=period_of_report or None,
         )
-        provenance_block = _format_provenance_block([fallback_record])
+        concurrent_8k_block, eightk_record, _ = _fetch_concurrent_8k_202(
+            company, periodic_filing, periodic_form=periodic_form, recent_8ks=recent_8ks
+        )
+        source_filings = [fallback_record]
+        if eightk_record is not None:
+            source_filings.append(eightk_record)
+        provenance_block = _format_provenance_block(source_filings)
         return {
             "filing_text": (
-                f"# {normalized_ticker} Latest 10-Q (Raw Fallback)\n\n"
-                f"{provenance_block}\n\n{raw_text}"
+                f"# {normalized_ticker} Latest {periodic_form} (Raw Fallback)\n\n"
+                f"{provenance_block}\n\n{raw_text}\n\n---\n\n"
+                f"## Same-Quarter Form 8-K (Item 2.02) — Exhibit 99.1 Earnings Release\n\n"
+                f"{concurrent_8k_block}"
             ),
-            "source_filings": [fallback_record],
+            "source_filings": source_filings,
+            "warnings": [],
             "ticker": normalized_ticker,
             "period_of_report": period_of_report,
             "filing_date": filing_date,
-            "period_basis": "Raw fallback — verify 3M vs. YTD cash flow columns",
-            "cash_flow_period_basis": "UNKNOWN",
+            "period_basis": "Raw fallback — verify 3M vs. YTD/12M cash flow columns",
+            "cash_flow_period_basis": "12M_YTD" if is_tenk else "UNKNOWN",
         }
 
-    financials = getattr(tenq, "financials", None)
-    income_stmt = financials.income_statement() if financials is not None else getattr(tenq, "income_statement", None)
-    balance_stmt = financials.balance_sheet() if financials is not None else getattr(tenq, "balance_sheet", None)
+    financials = getattr(periodic_obj, "financials", None)
+    income_stmt = (
+        financials.income_statement()
+        if financials is not None
+        else getattr(periodic_obj, "income_statement", None)
+    )
+    balance_stmt = (
+        financials.balance_sheet()
+        if financials is not None
+        else getattr(periodic_obj, "balance_sheet", None)
+    )
     cash_flow_stmt = (
         financials.cash_flow_statement()
         if financials is not None
-        else getattr(tenq, "cash_flow_statement", None)
+        else getattr(periodic_obj, "cash_flow_statement", None)
     )
 
     income_md = _render_statement(income_stmt)
     balance_md = _render_statement(balance_stmt)
-    cash_flow_md = _render_statement(cash_flow_stmt)
+    cash_flow_stmt_md = _render_statement(cash_flow_stmt)
 
-    if not any([income_md, balance_md, cash_flow_md]):
-        item1_fallback = _extract_item_text(tenq, "Part I", "Item 1") or _render_statement(tenq_filing)
-        statements_block = f"### Item 1 Raw Statements Fallback\n{item1_fallback[:16000]}"
+    if not any([income_md, balance_md, cash_flow_stmt_md]):
+        item_fallback = (
+            (
+                _extract_item_text(periodic_obj, "Part II", "Item 8")
+                if is_tenk
+                else _extract_item_text(periodic_obj, "Part I", "Item 1")
+            )
+            or _render_statement(periodic_filing)
+        )
+        statements_block = f"### Raw Financial Statements Fallback\n{item_fallback[:16000]}"
     else:
         statements_block = (
             f"### Consolidated Statements of Operations\n{income_md or '[Unavailable]'}\n\n"
             f"### Consolidated Balance Sheets\n{balance_md or '[Unavailable]'}\n\n"
-            f"### Consolidated Statements of Cash Flows\n{cash_flow_md or '[Unavailable]'}"
+            f"### Consolidated Statements of Cash Flows\n{cash_flow_stmt_md or '[Unavailable]'}"
         )
 
     period_of_report = (
-        _format_iso_date(getattr(tenq, "period_of_report", None))
-        or _format_iso_date(getattr(tenq_filing, "period_of_report", None))
+        _format_iso_date(getattr(periodic_obj, "period_of_report", None))
+        or _format_iso_date(getattr(periodic_filing, "period_of_report", None))
         or ""
     )
     filing_date = (
-        _format_iso_date(getattr(tenq, "filing_date", None))
-        or _format_iso_date(getattr(tenq_filing, "filing_date", None))
+        _format_iso_date(getattr(periodic_obj, "filing_date", None))
+        or _format_iso_date(getattr(periodic_filing, "filing_date", None))
         or ""
     )
-    company_name = str(getattr(tenq, "company", "") or getattr(company, "name", "") or normalized_ticker)
+    company_name = str(
+        getattr(periodic_obj, "company", "") or getattr(company, "name", "") or normalized_ticker
+    )
 
-    period_basis_label, cf_basis_code = _detect_period_basis(tenq, income_md, cash_flow_md)
+    period_basis_label, cf_basis_code = _detect_period_basis(
+        periodic_obj, income_md, cash_flow_stmt_md, form=periodic_form
+    )
 
     footnotes_dict = extract_targeted_footnotes(
-        tenq,
+        periodic_obj,
         topics=footnote_topics,
         extra_keywords=extra_footnote_keywords,
     )
@@ -744,40 +931,52 @@ def load_live_edgar_packet(
         else "[INFO] No targeted footnotes matched the active footnote registry."
     )
 
-    mda_block = _extract_mda_excerpt(tenq)
-    concurrent_8k_block, eightk_record = _fetch_concurrent_8k_202(company, tenq_filing)
+    mda_block = _extract_mda_excerpt(periodic_obj, form=periodic_form)
+    mda_heading = (
+        "## Part II, Item 7 — Management's Discussion & Analysis (MD&A)"
+        if is_tenk
+        else "## Part I, Item 2 — Management's Discussion & Analysis (MD&A)"
+    )
+    concurrent_8k_block, eightk_record, _ = _fetch_concurrent_8k_202(
+        company, periodic_filing, periodic_form=periodic_form, recent_8ks=recent_8ks
+    )
 
-    tenq_record = _build_filing_audit_record(
-        tenq_filing,
-        description="Primary quarterly report",
-        form_override=str(getattr(tenq_filing, "form", None) or "10-Q"),
+    periodic_record = _build_filing_audit_record(
+        periodic_filing,
+        description=report_desc,
+        form_override=periodic_form,
         period_override=period_of_report or None,
     )
-    source_filings: list[FilingAuditRecord] = [tenq_record]
+    source_filings: list[FilingAuditRecord] = [periodic_record]
     if eightk_record is not None:
         source_filings.append(eightk_record)
 
     provenance_block = _format_provenance_block(source_filings)
 
-    sections = [
-        f"# {company_name} ({normalized_ticker}) — Live SEC EDGAR Research Packet",
+    header_lines = [
         (
-            f"**Form:** {getattr(tenq_filing, 'form', '10-Q')} | "
+            f"**Form:** {periodic_form} | "
             f"**Period of Report:** {period_of_report or 'Unknown'} | "
             f"**Filed:** {filing_date or 'Unknown'}\n"
             f"**Period Basis:** {period_basis_label}\n"
             f"**`cash_flow_period_basis`:** `{cf_basis_code}`"
         ),
         provenance_block,
-        f"## Item 1. Primary Financial Statements\n\n{statements_block}",
+    ]
+
+    sections = [
+        f"# {company_name} ({normalized_ticker}) — Live SEC EDGAR Research Packet",
+        *header_lines,
+        f"## Primary Financial Statements\n\n{statements_block}",
         f"## Targeted Accounting Footnotes\n\n{footnotes_block}",
-        f"## Part I, Item 2 — Management's Discussion & Analysis (MD&A)\n\n{mda_block}",
-        f"## Concurrent Form 8-K (Item 2.02) — Exhibit 99.1 Earnings Release\n\n{concurrent_8k_block}",
+        f"{mda_heading}\n\n{mda_block}",
+        f"## Same-Quarter Form 8-K (Item 2.02) — Exhibit 99.1 Earnings Release\n\n{concurrent_8k_block}",
     ]
 
     return {
         "filing_text": "\n\n---\n\n".join(sections),
         "source_filings": source_filings,
+        "warnings": [],
         "ticker": normalized_ticker,
         "period_of_report": period_of_report,
         "filing_date": filing_date,

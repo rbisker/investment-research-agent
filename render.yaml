@@ -12,7 +12,7 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.8"
-      - key: DEFAULT_MODEL_MODEL
+      - key: DEFAULT_MODEL
         value: "deepseek/deepseek-v4.1-flash-1017"
       - key: FALLBACK_MODEL
         value: "google/gemini-4-hydrogen"

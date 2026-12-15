@@ -13,11 +13,12 @@ from research_agent import edgar_loader, graph
 from research_agent.compute_financials import compute_financials_node
 from research_agent.edgar_loader import (
     DEFAULT_FOOTNOTE_TOPICS,
+    PendingPeriodicFilingError,
     configure_edgar_identity,
     extract_targeted_footnotes,
     load_live_edgar_packet,
 )
-from research_agent.graph import run_research
+from research_agent.graph import build_research_graph, run_research
 from research_agent.schemas import (
     AdjustmentLineItem,
     FilingAuditRecord,
@@ -87,13 +88,14 @@ class _FakeTenQFiling:
         *,
         form: str = "10-Q",
         filing_date: str = "2026-10-30",
+        period_of_report: str = "2026-09-30",
         accession_number: str = "0000789019-26-000123",
         homepage_url: str = "https://www.sec.gov/Archives/edgar/data/789019/000078901926000123-index.htm",
     ) -> None:
         self._obj = obj
         self.form = form
         self.filing_date = filing_date
-        self.period_of_report = "2026-09-30"
+        self.period_of_report = period_of_report
         self.accession_number = accession_number
         self.homepage_url = homepage_url
 
@@ -147,9 +149,16 @@ class _FakeFilingsCollection:
 
 
 class _FakeEdgarModule:
-    def __init__(self, tenq_filing: Any, eightk_filings: list[Any]) -> None:
+    def __init__(
+        self,
+        tenq_filing: Any,
+        eightk_filings: list[Any],
+        *,
+        tenk_filing: Any = None,
+    ) -> None:
         self.identities: list[str] = []
         self._tenq_filing = tenq_filing
+        self._tenk_filing = tenk_filing
         self._eightk_filings = eightk_filings
 
     def set_identity(self, identity: str) -> None:
@@ -157,6 +166,7 @@ class _FakeEdgarModule:
 
     def Company(self, ticker: str) -> Any:
         tenq_filing = self._tenq_filing
+        tenk_filing = self._tenk_filing
         eightk_filings = self._eightk_filings
 
         class _FakeCompany:
@@ -165,6 +175,8 @@ class _FakeEdgarModule:
             def get_filings(self, *, form: str) -> _FakeFilingsCollection:
                 if form == "10-Q":
                     return _FakeFilingsCollection([tenq_filing] if tenq_filing else [])
+                if form == "10-K":
+                    return _FakeFilingsCollection([tenk_filing] if tenk_filing else [])
                 if form == "8-K":
                     return _FakeFilingsCollection(eightk_filings)
                 return _FakeFilingsCollection([])
@@ -430,3 +442,286 @@ def test_compute_node_preserves_cash_flow_period_basis_string() -> None:
     )
     out = compute_financials_node({"ticker": "LIVECO", "thesis_text": "", "financials": fin, "transcript_analysis": None, "final_memo": None, "errors": []})
     assert out["financials"].extra_metrics["cash_flow_period_basis"] == "9M_YTD"
+
+
+def test_pending_10q_after_recent_8k_aborts_before_parsing_or_llm(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When a newer 8-K lacks a filed 10-Q/10-K, abort immediately with zero parsing/LLM calls."""
+
+    class _NoParseTenQFiling(_FakeTenQFiling):
+        def obj(self) -> Any:
+            raise AssertionError("10-Q .obj() should not be parsed when a newer 8-K lacks 10-Q/K")
+
+    class _NoParseEightKFiling(_FakeEightKFiling):
+        def obj(self) -> Any:
+            raise AssertionError("8-K .obj() should not be parsed when aborting on pending 10-Q/K")
+
+    q3_tenq = _NoParseTenQFiling(
+        _FakeTenQ(fiscal_period="Q3", cf_label="Nine Months Ended"),
+        filing_date="2026-10-30",
+        period_of_report="2026-09-30",
+        accession_number="0000789019-26-000123",
+    )
+    q3_matching_8k = _NoParseEightKFiling(
+        filing_date="2026-10-29",
+        items=["2.02", "9.01"],
+        release_text="Q3 earnings release matching the Q3 10-Q.",
+        accession_number="0000789019-26-000120",
+    )
+    newer_q4_unfiled_8k = _NoParseEightKFiling(
+        filing_date="2026-12-10",
+        items=["2.02", "9.01"],
+        release_text="Q4 preliminary earnings release before Q4 10-K was filed.",
+        accession_number="0000789019-26-000200",
+        period_of_report="2026-12-10",
+    )
+
+    fake_edgar = _FakeEdgarModule(
+        q3_tenq,
+        [newer_q4_unfiled_8k, q3_matching_8k],
+    )
+    monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
+    caplog.set_level("WARNING", logger="research_agent.edgar_loader")
+
+    with pytest.raises(PendingPeriodicFilingError) as exc_info:
+        load_live_edgar_packet("NVDA")
+
+    msg = str(exc_info.value)
+    assert "2026-12-10" in msg
+    assert "0000789019-26-000200" in msg
+    assert "try again once the corresponding 10-Q or 10-K has been filed" in msg
+    assert "try again once the corresponding 10-Q or 10-K has been filed" in caplog.text
+
+
+def test_selects_10k_for_fiscal_q4_when_newer_or_no_10q(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use Form 10-K for fiscal Q4 when newer than Q3 10-Q or when 10-Q is absent."""
+
+    class _FakeTenK(_FakeTenQ):
+        def __init__(self) -> None:
+            super().__init__(fiscal_period="FY", cf_label="Twelve Months Ended")
+            self.period_of_report = "2026-12-31"
+            self.filing_date = "2027-02-15"
+
+        def get_item_with_part(self, part: str, item: str) -> str:
+            if part == "Part II" and item == "Item 7":
+                return "FY 2026 MD&A Liquidity: Cash flows and full-year Non-GAAP table."
+            return ""
+
+    q3_tenq = _FakeTenQFiling(
+        _FakeTenQ(fiscal_period="Q3", cf_label="Nine Months Ended"),
+        form="10-Q",
+        filing_date="2026-10-30",
+        period_of_report="2026-09-30",
+        accession_number="0000789019-26-000123",
+    )
+    q4_tenk = _FakeTenQFiling(
+        _FakeTenK(),
+        form="10-K",
+        filing_date="2027-02-15",
+        period_of_report="2026-12-31",
+        accession_number="0000789019-27-000010",
+    )
+    q3_8k = _FakeEightKFiling(
+        filing_date="2026-10-29",
+        items=["2.02"],
+        release_text="Q3 2026 earnings release.",
+        accession_number="0000789019-26-000120",
+    )
+    q4_8k = _FakeEightKFiling(
+        filing_date="2027-02-10",
+        items=["2.02", "9.01"],
+        release_text="Q4 and Full-Year 2026 earnings release.",
+        accession_number="0000789019-27-000008",
+        period_of_report="2027-02-10",
+    )
+
+    monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
+
+    # Case 1: Both Q3 10-Q and newer Q4 10-K exist -> picks 10-K + Q4 8-K
+    fake_edgar = _FakeEdgarModule(q3_tenq, [q4_8k, q3_8k], tenk_filing=q4_tenk)
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
+
+    packet = load_live_edgar_packet("AAPL")
+    assert packet["cash_flow_period_basis"] == "12M_YTD"
+    assert packet["period_of_report"] == "2026-12-31"
+    assert packet["warnings"] == []
+    assert "## Part II, Item 7 — Management's Discussion & Analysis (MD&A)" in packet["filing_text"]
+    assert "FY 2026 MD&A Liquidity" in packet["filing_text"]
+    assert "Q4 and Full-Year 2026 earnings release." in packet["filing_text"]
+    assert "Q3 2026 earnings release." not in packet["filing_text"]
+    assert [rec.form for rec in packet["source_filings"]] == ["10-K", "8-K"]
+    assert [rec.accession_number for rec in packet["source_filings"]] == [
+        "0000789019-27-000010",
+        "0000789019-27-000008",
+    ]
+
+    # Case 2: No 10-Q filings at all -> picks 10-K cleanly instead of FileNotFoundError
+    fake_edgar_no_10q = _FakeEdgarModule(None, [q4_8k], tenk_filing=q4_tenk)
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar_no_10q)
+    packet_only_10k = load_live_edgar_packet("AAPL")
+    assert packet_only_10k["source_filings"][0].form == "10-K"
+
+
+def test_pending_10q_terminates_run_with_zero_llm_or_transcript_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Terminates run_research and direct graph runs immediately with zero LLM/transcript calls."""
+    from research_agent.web_app import extract_filing_warnings
+
+    q3_tenq = _FakeTenQFiling(
+        _FakeTenQ(fiscal_period="Q3", cf_label="Nine Months Ended"),
+        filing_date="2026-10-30",
+        period_of_report="2026-09-30",
+        accession_number="0000789019-26-000123",
+    )
+    newer_q4_8k = _FakeEightKFiling(
+        filing_date="2026-12-10",
+        items=["2.02", "9.01"],
+        release_text="Q4 release before 10-K.",
+        accession_number="0000789019-26-000200",
+        period_of_report="2026-12-10",
+    )
+    fake_edgar = _FakeEdgarModule(q3_tenq, [newer_q4_8k])
+    monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
+    monkeypatch.setattr(graph, "load_live_edgar_packet", load_live_edgar_packet)
+
+    def _fail_if_transcript_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Transcript loader should not run when 10-Q/10-K is pending")
+
+    monkeypatch.setattr(graph, "load_transcript_with_metadata", _fail_if_transcript_called)
+
+    llm_calls: list[type[BaseModel]] = []
+
+    class _ZeroUsageLLM:
+        def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    llm_calls.append(schema)
+                    raise AssertionError(f"LLM should not be called ({schema.__name__})")
+
+            return _Runner()
+
+    progress_events: list[tuple[int, str]] = []
+    state = run_research(
+        "NVDA",
+        llm=_ZeroUsageLLM(),
+        on_progress=lambda pct, msg: progress_events.append((pct, msg)),
+    )
+
+    assert llm_calls == []
+    assert state["financials"] is None
+    assert state["transcript_analysis"] is None
+    assert state["final_memo"] is None
+    assert state["errors"] == []
+    assert state.get("halted_reason")
+    assert "try again once the corresponding 10-Q or 10-K has been filed" in state["halted_reason"]
+
+    ui_warnings = extract_filing_warnings(state)
+    assert len(ui_warnings) == 1
+    assert "2026-12-10" in ui_warnings[0]
+    assert progress_events[-1][0] == 100
+    assert "waiting for 10-Q/10-K filing" in progress_events[-1][1]
+
+    # Direct build_research_graph() runs also skip compute + synthesis LLM cleanly
+    direct_state = build_research_graph(llm=_ZeroUsageLLM()).invoke(
+        {
+            "ticker": "NVDA",
+            "thesis_text": "",
+            "transcript_text": "",
+            "financials": None,
+            "transcript_analysis": None,
+            "final_memo": None,
+            "errors": [],
+        }
+    )
+    assert llm_calls == []
+    assert direct_state["final_memo"] is None
+    assert direct_state["errors"] == []
+    assert direct_state.get("halted_reason")
+
+
+def test_only_earnings_release_8ks_with_item_202_are_retrieved_or_parsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject non-2.02 8-Ks (e.g., 5.02, 7.01, 8.01, 9.01-only, 12.02) and look past >15 8-Ks."""
+    assert edgar_loader._is_earnings_release_8k(SimpleNamespace(form="8-K", items=["2.02"])) is True
+    assert (
+        edgar_loader._is_earnings_release_8k(SimpleNamespace(form="8-K", items=["2.02", "9.01"]))
+        is True
+    )
+    assert (
+        edgar_loader._is_earnings_release_8k(
+            SimpleNamespace(form="8-K/A", items=["Item 2.02", "Item 9.01"])
+        )
+        is True
+    )
+    assert edgar_loader._is_earnings_release_8k(SimpleNamespace(form="8-K", items="2.02, 9.01")) is True
+
+    for non_earnings_items in (
+        ["9.01"],
+        ["5.02", "9.01"],
+        ["7.01", "9.01"],
+        ["8.01", "9.01"],
+        ["12.02"],
+        [],
+    ):
+        assert (
+            edgar_loader._is_earnings_release_8k(
+                SimpleNamespace(form="8-K", items=non_earnings_items)
+            )
+            is False
+        )
+
+    class _NoParseNonEarnings8K(_FakeEightKFiling):
+        def obj(self) -> Any:
+            raise AssertionError(
+                f"Non-earnings 8-K (items={self.items}) must never be parsed"
+            )
+
+    assert (
+        edgar_loader._extract_exhibit_99_1_text(
+            _NoParseNonEarnings8K("2026-11-20", ["7.01", "9.01"], "Investor slides.")
+        )
+        == ""
+    )
+
+    tenq = _FakeTenQFiling(
+        _FakeTenQ(fiscal_period="Q3", cf_label="Nine Months Ended"),
+        filing_date="2026-10-30",
+        period_of_report="2026-09-30",
+        accession_number="0000789019-26-000123",
+    )
+    # 20 recent non-earnings 8-Ks (filed AFTER the 10-Q!) sit ahead of the Item 2.02 8-K
+    unrelated_8ks = [
+        _NoParseNonEarnings8K(
+            filing_date="2026-12-05",
+            items=["5.02", "9.01"] if idx % 3 == 0 else (["7.01", "9.01"] if idx % 3 == 1 else ["9.01"]),
+            release_text=f"Non-earnings 8-K #{idx}",
+            accession_number=f"0000789019-26-99{idx:04d}",
+        )
+        for idx in range(20)
+    ]
+    earnings_8k = _FakeEightKFiling(
+        filing_date="2026-10-29",
+        items=["2.02", "9.01"],
+        release_text="Valid Q3 earnings press release.",
+        accession_number="0000789019-26-000120",
+    )
+
+    fake_edgar = _FakeEdgarModule(tenq, [*unrelated_8ks, earnings_8k])
+    monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
+
+    packet = load_live_edgar_packet("AAPL")
+    assert [rec.accession_number for rec in packet["source_filings"]] == [
+        "0000789019-26-000123",
+        "0000789019-26-000120",
+    ]
+    assert "Valid Q3 earnings press release." in packet["filing_text"]
+    assert "Non-earnings 8-K" not in packet["filing_text"]

@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -300,13 +300,50 @@ def format_filings_evaluated_label(memo: InvestmentMemo) -> str:
     return "Filings Evaluated — None recorded"
 
 
-def _render_memo_tab(container: ui.column, memo: InvestmentMemo | None) -> None:
+def extract_filing_warnings(state: ResearchState) -> list[str]:
+    """Return human-readable filing/period alignment warnings from ``state['audit_trail']``."""
+    return [
+        str(entry).removeprefix("[WARNING]").strip()
+        for entry in (state.get("audit_trail") or [])
+        if str(entry).startswith("[WARNING]")
+    ]
+
+
+def _render_warnings_banner(warnings: Sequence[str] | None) -> None:
+    """Render an amber warning card when a recent 8-K precedes its 10-Q/10-K or periods differ."""
+    if not warnings:
+        return
+    with ui.card().classes("w-full bg-amber-1 text-dark border border-warning"):
+        with ui.row().classes("items-center gap-2"):
+            ui.icon("warning", color="warning")
+            ui.label("Pending 10-Q / 10-K & Filing Alignment Notice").classes(
+                "text-subtitle2 font-bold"
+            )
+        ui.markdown("\n".join(f"- {warning}" for warning in warnings)).classes("text-sm")
+
+
+def _render_memo_tab(
+    container: ui.column,
+    memo: InvestmentMemo | None,
+    *,
+    filing_warnings: Sequence[str] | None = None,
+    halted_reason: str | None = None,
+) -> None:
     """Render the Memo & Takeaways tab contents."""
     container.clear()
     with container:
+        _render_warnings_banner(filing_warnings)
         if memo is None:
             with ui.card().classes("w-full"):
-                ui.label("No investment memo generated.").classes("text-subtitle1 text-grey")
+                if halted_reason:
+                    ui.label(
+                        "Run terminated early — try again once the 10-Q or 10-K has been filed."
+                    ).classes("text-subtitle1 font-medium text-warning")
+                    ui.label(
+                        "No LLM calls were made so tokens and processing were conserved."
+                    ).classes("text-sm text-grey-7")
+                else:
+                    ui.label("No investment memo generated.").classes("text-subtitle1 text-grey")
             return
 
         with ui.card().classes("w-full"):
@@ -385,13 +422,22 @@ def _render_memo_tab(container: ui.column, memo: InvestmentMemo | None) -> None:
 def _render_financials_tab(
     container: ui.column,
     financials: NormalizedFinancials | None,
+    *,
+    filing_warnings: Sequence[str] | None = None,
+    halted_reason: str | None = None,
 ) -> None:
     """Render the House Financials tab contents."""
     container.clear()
     with container:
+        _render_warnings_banner(filing_warnings)
         if financials is None:
             with ui.card().classes("w-full"):
-                ui.label("No normalized financials available.").classes("text-subtitle1 text-grey")
+                msg = (
+                    "Financial analysis skipped — awaiting the corresponding Form 10-Q or Form 10-K filing."
+                    if halted_reason
+                    else "No normalized financials available."
+                )
+                ui.label(msg).classes("text-subtitle1 text-grey")
             return
 
         cf_basis = str(financials.extra_metrics.get("cash_flow_period_basis", "3M / Standard"))
@@ -450,15 +496,24 @@ def _render_audit_tab(
     errors = state.get("errors") or []
     source_filings = state.get("source_filings") or []
     audit_trail = state.get("audit_trail") or []
+    filing_warnings = extract_filing_warnings(state)
+    halted_reason = state.get("halted_reason")
 
     with container:
         if errors:
             with ui.card().classes("w-full bg-red-1 border border-red-4"):
                 ui.label("Pipeline Errors").classes("text-subtitle1 font-bold text-negative")
                 ui.markdown("\n".join(f"- {err}" for err in errors))
+        elif halted_reason:
+            with ui.card().classes("w-full border border-warning"):
+                ui.label(
+                    "Run halted early before LLM processing (awaiting Form 10-Q / 10-K filing)."
+                ).classes("text-warning font-medium")
         else:
             with ui.card().classes("w-full border border-positive"):
                 ui.label("Pipeline completed with zero errors.").classes("text-positive font-medium")
+
+        _render_warnings_banner(filing_warnings)
 
         with ui.card().classes("w-full"):
             ui.label("SEC Source Filings Provenance").classes("text-subtitle1 font-bold")
@@ -742,8 +797,20 @@ def research_page(client: Client) -> None:
             )
             if not client.is_deleted and client.id in Client.instances:
                 serialized_json = serialize_research_state(result_state)
-                _render_memo_tab(memo_container, result_state.get("final_memo"))
-                _render_financials_tab(financials_container, result_state.get("financials"))
+                filing_warnings = extract_filing_warnings(result_state)
+                halted_reason = result_state.get("halted_reason")
+                _render_memo_tab(
+                    memo_container,
+                    result_state.get("final_memo"),
+                    filing_warnings=filing_warnings,
+                    halted_reason=halted_reason,
+                )
+                _render_financials_tab(
+                    financials_container,
+                    result_state.get("financials"),
+                    filing_warnings=filing_warnings,
+                    halted_reason=halted_reason,
+                )
                 _render_audit_tab(audit_container, result_state, serialized_json, ticker)
                 progress_bar.set_value(1.0)
                 run_errors = result_state.get("errors") or []
@@ -756,6 +823,31 @@ def research_page(client: Client) -> None:
                     ui.notify(
                         f"Research completed for {ticker} with {len(run_errors)} error(s)",
                         type="warning",
+                    )
+                elif halted_reason:
+                    summary = (
+                        f"[Halted] {ticker}: corresponding 10-Q/10-K not filed yet — "
+                        "try again once filed"
+                    )
+                    status_label.set_text(summary)
+                    console_log.push(f"[WARNING] {halted_reason}")
+                    console_log.push(summary)
+                    ui.notify(
+                        halted_reason,
+                        type="warning",
+                        timeout=12000,
+                    )
+                elif filing_warnings:
+                    summary = (
+                        f"[100%] Completed research for {ticker} "
+                        f"(notice: see filing alignment warnings)"
+                    )
+                    status_label.set_text(summary)
+                    console_log.push(summary)
+                    ui.notify(
+                        filing_warnings[0],
+                        type="warning",
+                        timeout=10000,
                     )
                 else:
                     status_label.set_text(f"[100%] Completed research for {ticker}")

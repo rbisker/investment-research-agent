@@ -28,6 +28,7 @@ from research_agent.web_app import (
     build_run_research_kwargs,
     capture_console_output,
     decode_transcript_upload,
+    extract_filing_warnings,
     format_filings_evaluated_label,
     is_sample_mode,
     resolve_reload_enabled,
@@ -363,8 +364,26 @@ def test_console_captures_token_bumps_retries_and_node_errors() -> None:
     assert "transcript_analysis_node failed for 'ACME'" in state["errors"][0]
 
     combined = "\n".join(console_lines)
-    assert "retrying with max_tokens=16384" in combined
+    assert "retrying with max_tokens=13192" in combined
     assert "retrying with method='function_calling'" in combined
     assert "transcript_analysis_node failed for 'ACME'" in combined
     assert "transcript_analysis_node finished with errors" in combined
     assert any(pct == 100 for pct, _ in progress_events)
+
+
+def test_extract_filing_warnings_reads_audit_trail_warnings() -> None:
+    warnings = extract_filing_warnings(
+        {
+            "ticker": "NVDA",
+            "thesis_text": "",
+            "financials": None,
+            "transcript_analysis": None,
+            "final_memo": None,
+            "audit_trail": [
+                "Ingested SEC 10-Q",
+                "[WARNING] Latest earnings release Form 8-K has no 10-Q yet.",
+            ],
+            "errors": [],
+        }
+    )
+    assert warnings == ["Latest earnings release Form 8-K has no 10-Q yet."]

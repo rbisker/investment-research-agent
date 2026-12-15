@@ -25,7 +25,7 @@ _PRESS_RELEASE_STEMS: tuple[str, ...] = (
     "8k_2_02",
     "earnings_release",
 )
-_PRESS_RELEASE_GLOBS: tuple[str, ...] = ("*press*release*", "*8k*2*02*", "*8-k*")
+_PRESS_RELEASE_GLOBS: tuple[str, ...] = ("*press*release*", "*8k*2*02*", "*8-k*2*02*")
 
 _IR_PRESENTATION_STEMS: tuple[str, ...] = (
     "ir_presentation",

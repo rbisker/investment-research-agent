@@ -321,5 +321,7 @@ class ResearchState(TypedDict):
     final_memo: InvestmentMemo | None
     source_filings: NotRequired[list[FilingAuditRecord]]
     transcript_metadata: NotRequired[TranscriptAuditRecord | None]
+    preloaded_edgar_packet: NotRequired[dict[str, Any] | None]
+    halted_reason: NotRequired[str | None]
     audit_trail: NotRequired[Annotated[list[str], operator.add]]
     errors: Annotated[list[str], operator.add]

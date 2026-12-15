@@ -709,6 +709,9 @@ def compute_financials_node(state: ResearchState) -> dict[str, Any]:
     metrics without LLM calls, and writes the validated ``NormalizedFinancials``
     to ``state['financials']`` (or records a readable error in ``state['errors']``).
     """
+    if state.get("halted_reason"):
+        return {}
+
     financials = state.get("financials")
     if financials is None:
         msg = "compute_financials_node skipped: state['financials'] is None."

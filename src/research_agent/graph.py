@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,7 +18,10 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
 from research_agent.compute_financials import compute_financials_node
-from research_agent.edgar_loader import load_live_edgar_packet
+from research_agent.edgar_loader import (
+    PendingPeriodicFilingError,
+    load_live_edgar_packet,
+)
 from research_agent.schemas import (
     FilingAuditRecord,
     InvestmentMemo,
@@ -500,11 +504,13 @@ def _make_financial_analysis_node(llm: Any | None = None):
                 )
                 meta_note = f" Filing provenance: source=local_fixture, ticker={ticker}."
             else:
-                packet = load_live_edgar_packet(
-                    ticker,
-                    footnote_topics=state.get("footnote_topics"),
-                    extra_footnote_keywords=state.get("extra_footnote_keywords"),
-                )
+                packet = state.get("preloaded_edgar_packet")
+                if packet is None:
+                    packet = load_live_edgar_packet(
+                        ticker,
+                        footnote_topics=state.get("footnote_topics"),
+                        extra_footnote_keywords=state.get("extra_footnote_keywords"),
+                    )
                 documents_text = packet["filing_text"]
                 raw_records = packet.get("source_filings") or []
                 source_filings = [FilingAuditRecord.model_validate(r) for r in raw_records]
@@ -524,6 +530,9 @@ def _make_financial_analysis_node(llm: Any | None = None):
                         for rec in source_filings
                     )
                     meta_note = f" Filing provenance: source=sec_edgar; {filing_summaries}."
+                for warning in packet.get("warnings") or []:
+                    audit_entries.append(f"[WARNING] {warning}")
+                    meta_note = f"{meta_note} Pending filing note: {warning}"
 
             system_msg = SystemMessage(
                 content=(
@@ -561,7 +570,18 @@ def _make_financial_analysis_node(llm: Any | None = None):
             return {
                 "financials": financials,
                 "source_filings": source_filings,
+                "preloaded_edgar_packet": None,
                 "audit_trail": audit_entries,
+            }
+        except PendingPeriodicFilingError as exc:
+            msg = str(exc)
+            logger.warning("%s", msg)
+            return {
+                "financials": None,
+                "source_filings": [],
+                "preloaded_edgar_packet": None,
+                "halted_reason": msg,
+                "audit_trail": [f"[WARNING] {msg}"],
             }
         except Exception as exc:  # noqa: BLE001
             err_msg = f"financial_analysis_node failed for '{ticker}': {exc}"
@@ -569,6 +589,7 @@ def _make_financial_analysis_node(llm: Any | None = None):
             return {
                 "financials": None,
                 "source_filings": [],
+                "preloaded_edgar_packet": None,
                 "errors": [err_msg],
             }
 
@@ -720,8 +741,13 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
     def thesis_synthesis_node(state: ResearchState) -> dict[str, Any]:
         ticker = state["ticker"].strip().upper()
         try:
-            skill_prompt = get_skill_prompt("thesis-pressure-test")
             thesis_text = (state.get("thesis_text") or "").strip()
+            if state.get("halted_reason"):
+                return {
+                    "thesis_text": thesis_text,
+                    "final_memo": None,
+                }
+            skill_prompt = get_skill_prompt("thesis-pressure-test")
             if not thesis_text and has_local_fixture(ticker):
                 thesis_text = fetch_investment_thesis.invoke({"ticker": ticker})
 
@@ -804,6 +830,43 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                 else "None (no earnings transcript evaluated)"
             )
 
+            period_warnings = [
+                str(entry).removeprefix("[WARNING]").strip()
+                for entry in (state.get("audit_trail") or [])
+                if str(entry).startswith("[WARNING]")
+            ]
+            periodic_records = [
+                rec for rec in source_filings if rec.form.upper().startswith(("10-Q", "10-K"))
+            ]
+            new_audit_warnings: list[str] = []
+            if (
+                periodic_records
+                and transcript_metadata is not None
+                and transcript_metadata.transcript_date
+                and periodic_records[0].filing_date
+            ):
+                try:
+                    t_dt = datetime.strptime(transcript_metadata.transcript_date[:10], "%Y-%m-%d").date()
+                    p_dt = datetime.strptime(periodic_records[0].filing_date[:10], "%Y-%m-%d").date()
+                    if (t_dt - p_dt).days > 14:
+                        mismatch_msg = (
+                            f"Transcript call date ({t_dt.isoformat()}) is {(t_dt - p_dt).days} days "
+                            f"after the latest filed {periodic_records[0].form} "
+                            f"(filed {p_dt.isoformat()}, period {periodic_records[0].period_of_report or 'N/A'}); "
+                            "the corresponding 10-Q/10-K for that call may not be filed yet."
+                        )
+                        logger.warning("%s", mismatch_msg)
+                        period_warnings.append(mismatch_msg)
+                        new_audit_warnings.append(f"[WARNING] {mismatch_msg}")
+                except ValueError:
+                    pass
+
+            warnings_block = (
+                "\n".join(f"- {w}" for w in period_warnings)
+                if period_warnings
+                else "None"
+            )
+
             system_msg = SystemMessage(
                 content=(
                     f"{skill_prompt}\n\n"
@@ -818,6 +881,7 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                     f"Synthesize the InvestmentMemo for ticker '{ticker}'.\n\n"
                     f"### SEC Filing Provenance\n{provenance_block}\n\n"
                     f"### Earnings Transcript Provenance\n{transcript_provenance}\n\n"
+                    f"### Filing & Period Alignment Warnings\n{warnings_block}\n\n"
                     f"### Investment Thesis\n{thesis_section}\n\n"
                     f"### Verified NormalizedFinancials\n{financials_json}\n\n"
                     f"### TranscriptAnalysis\n{transcript_json}\n\n"
@@ -843,10 +907,13 @@ def _make_thesis_synthesis_node(llm: Any | None = None):
                     memo.pillar_verdicts
                 )
             memo = memo.model_copy(update=memo_updates)
-            return {
+            result: dict[str, Any] = {
                 "thesis_text": thesis_text,
                 "final_memo": memo,
             }
+            if new_audit_warnings:
+                result["audit_trail"] = new_audit_warnings
+            return result
         except Exception as exc:  # noqa: BLE001
             err_msg = f"thesis_synthesis_node failed for '{ticker}': {exc}"
             logger.error("%s", err_msg)
@@ -933,6 +1000,51 @@ def run_research(
     if not resolved_thesis and thesis_path is not None:
         resolved_thesis = read_transcript_file(thesis_path)
 
+    normalized_topics = list(footnote_topics) if footnote_topics is not None else None
+    normalized_extra_kw = (
+        {str(k): list(v) for k, v in extra_footnote_keywords.items()}
+        if extra_footnote_keywords is not None
+        else None
+    )
+
+    preloaded_packet: dict[str, Any] | None = None
+    if not has_local_fixture(normalized_ticker):
+        try:
+            preloaded_packet = load_live_edgar_packet(
+                normalized_ticker,
+                footnote_topics=normalized_topics,
+                extra_footnote_keywords=normalized_extra_kw,
+            )
+        except PendingPeriodicFilingError as exc:
+            warning_msg = str(exc)
+            if progress_cb is not None:
+                progress_cb(
+                    100,
+                    f"Halted run for {normalized_ticker}: waiting for 10-Q/10-K filing",
+                )
+            return cast(
+                ResearchState,
+                {
+                    "ticker": normalized_ticker,
+                    "thesis_text": resolved_thesis,
+                    "transcript_text": "",
+                    "footnote_topics": normalized_topics,
+                    "extra_footnote_keywords": normalized_extra_kw,
+                    "financial_overrides": financial_overrides,
+                    "financials": None,
+                    "transcript_analysis": None,
+                    "final_memo": None,
+                    "source_filings": [],
+                    "transcript_metadata": None,
+                    "halted_reason": warning_msg,
+                    "audit_trail": [f"[WARNING] {warning_msg}"],
+                    "errors": [],
+                },
+            )
+        except Exception:  # noqa: BLE001
+            # Let financial_analysis_node surface unexpected ingestion errors normally.
+            preloaded_packet = None
+
     resolved_transcript, transcript_metadata = load_transcript_with_metadata(
         normalized_ticker,
         transcript_text=transcript_text,
@@ -947,12 +1059,8 @@ def run_research(
         "ticker": normalized_ticker,
         "thesis_text": resolved_thesis,
         "transcript_text": resolved_transcript,
-        "footnote_topics": list(footnote_topics) if footnote_topics is not None else None,
-        "extra_footnote_keywords": (
-            {str(k): list(v) for k, v in extra_footnote_keywords.items()}
-            if extra_footnote_keywords is not None
-            else None
-        ),
+        "footnote_topics": normalized_topics,
+        "extra_footnote_keywords": normalized_extra_kw,
         "financial_overrides": financial_overrides,
         "financials": None,
         "transcript_analysis": None,
@@ -962,6 +1070,8 @@ def run_research(
         "audit_trail": [],
         "errors": [],
     }
+    if preloaded_packet is not None:
+        initial_state["preloaded_edgar_packet"] = preloaded_packet
 
     if progress_cb is None:
         return graph.invoke(initial_state)

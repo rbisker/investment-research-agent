@@ -1059,7 +1059,7 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
             class _Runner:
                 def invoke(self, _messages: list[Any]) -> BaseModel:
                     observed_max_tokens.append(parent.max_tokens)
-                    if parent._always_fail or parent.max_tokens < 16_000:
+                    if parent._always_fail or parent.max_tokens < 13_000:
                         raise RuntimeError(
                             "Could not parse response content as the length limit was reached"
                         )
@@ -1073,7 +1073,7 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
         [HumanMessage(content="Extract ACME")],
     )
     assert result == sample_fin
-    assert observed_max_tokens == [8192, 16384]
+    assert observed_max_tokens == [8192, 13192]
 
     observed_max_tokens.clear()
     with pytest.raises(RuntimeError, match="length limit"):
@@ -1082,7 +1082,7 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
             NormalizedFinancials,
             [HumanMessage(content="Extract ACME")],
         )
-    assert observed_max_tokens == [8192, 16384, 32768]
+    assert observed_max_tokens == [8192, 13192, 18192]
 
 
 def test_fallback_model_resolution_and_byok_failover(
@@ -1097,6 +1097,10 @@ def test_fallback_model_resolution_and_byok_failover(
         "LLM_FALLBACK_MODEL",
         "OPENROUTER_BASE_URL",
         "OPENAI_API_KEY",
+        "LLM_REASONING_EFFORT",
+        "LLM_FINANCIAL_REASONING_EFFORT",
+        "LLM_TRANSCRIPT_REASONING_EFFORT",
+        "LLM_SYNTHESIS_REASONING_EFFORT",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")

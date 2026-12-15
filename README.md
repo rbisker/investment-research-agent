@@ -19,8 +19,8 @@ Built with **LangGraph**, **Pydantic v2**, and **NiceGUI**.
 - **Adversarial Thesis Pressure-Testing:** Evaluates investment thesis pillars against primary filings and transcript evidence, grading each pillar (`INTACT`, `AT-RISK`, or `BROKEN`). Automatically falls back to a **Quarterly Takeaway Mode** when no thesis is supplied.
 - **Dual Operating Modes & Modern Web UI:**
   - **Sample Company (Demo):** Instant, offline evaluation using bundled fixtures (`ACME`, `WIDG`).
-  - **Live SEC EDGAR Ticker:** Automated retrieval of 10-Q/10-K filings and footnote packets for live public equities.
-  - Interactive **NiceGUI** web interface with real-time pipeline streaming and progress tracking.
+  - **Live SEC EDGAR Ticker:** Automated retrieval of 10-Q/10-K filings, concurrent Item 2.02 8-K earnings releases, and footnote packets for live public equities, paired with **automated earnings call transcript importing via Alpha Vantage (`EARNINGS_CALL_TRANSCRIPT`) by default** when no transcript is uploaded.
+  - Interactive **NiceGUI** web interface with real-time pipeline progress, filing/transcript provenance headers, live **Console** output tab, and local auto-reload on code changes.
 
 ---
 
@@ -28,8 +28,9 @@ Built with **LangGraph**, **Pydantic v2**, and **NiceGUI**.
 
 - **Framework & Orchestration:** [LangGraph](https://github.com/langchain-ai/langgraph), [LangChain Core](https://github.com/langchain-ai/langchain)
 - **Data Validation & Schemas:** [Pydantic v2](https://docs.pydantic.dev/) (`extra="forbid"`)
-- **LLM Integration:** OpenAI / OpenRouter API (*Default: Google Gemini Hydrogen*)
+- **LLM Integration:** OpenAI / OpenRouter API (*configurable `DEFAULT_MODEL`, automatic `FALLBACK_MODEL`, per-stage reasoning effort, and `max_tokens` retry*)
 - **Financial Ingestion:** `edgartools` (SEC EDGAR), `pypdf`, `python-pptx`
+- **Transcript Ingestion:** Alpha Vantage `EARNINGS_CALL_TRANSCRIPT` API (`AlphaVantageTranscriptProvider`, default in Web UI), local `transcripts/` files (`LocalTranscriptProvider`), and Web UI `.md`/`.txt` uploads
 - **Frontend / UI:** [NiceGUI](https://nicegui.io/)
 - **Tooling & Environment:** Python 3.12+, `uv`, `pytest`, `ruff`
 
@@ -54,7 +55,7 @@ investment-research-agent/
 │   ├── schemas.py              # Strict Pydantic contracts & ResearchState
 │   ├── compute_financials.py   # Deterministic Decimal EBIT/FCF compute engine
 │   ├── edgar_loader.py         # SEC EDGAR live packet builder & footnote extractor
-│   ├── transcript_loader.py    # Modular local / pluggable transcript provider
+│   ├── transcript_loader.py    # Modular Alpha Vantage, local file & pluggable transcript providers
 │   ├── skill_loader.py         # YAML frontmatter + Markdown parser for skills
 │   ├── tools.py                # Fixture loaders & document extraction helpers
 │   └── web_app.py              # NiceGUI web interface
@@ -88,9 +89,29 @@ OPENROUTER_API_KEY=your_openrouter_api_key
 # Required for live SEC EDGAR filing ingestion (User-Agent header format):
 SEC_EDGAR_IDENTITY="YourName yourname@example.com"
 
-# Optional: Default model override (defaults to google/gemini-2.5-pro or google/gemini-4-hydrogen)
-DEFAULT_MODEL=google/gemini-2.5-pro
+# Automated earnings call transcript retrieval (default provider in the Web UI):
+ALPHAVANTAGE_API_KEY=your_alpha_vantage_api_key
+# Optional: "alpha_vantage" (used automatically by web_app.py) or "local" (default for headless CLI):
+TRANSCRIPT_PROVIDER=alpha_vantage
+
+# Optional: Model, fallback, token budget & per-stage reasoning effort overrides
+DEFAULT_MODEL=google/gemini-4-hydrogen
+FALLBACK_MODEL=google/gemini-2.5-flash
+LLM_MAX_TOKENS=16000
+LLM_FINANCIAL_REASONING_EFFORT=low
+LLM_TRANSCRIPT_REASONING_EFFORT=low
+LLM_SYNTHESIS_REASONING_EFFORT=medium
 ```
+
+### Automated Earnings Call Transcript Ingestion
+
+When running a **Live SEC EDGAR Ticker** analysis, [`transcript_loader.py`](src/research_agent/transcript_loader.py) resolves earnings call transcripts automatically in the following order:
+
+1. **Uploaded / Explicit Transcript:** Uses a `.md` or `.txt` transcript uploaded in the Web UI (or `transcript_text` / `transcript_path` passed to `run_research()`).
+2. **Sample Fixtures:** Uses bundled transcripts for demo tickers (`ACME`, `WIDG`).
+3. **Local `transcripts/` Directory (`LocalTranscriptProvider`):** Checks `transcripts/{TICKER}_{PERIOD}.*` and `transcripts/{TICKER}.*` (`.md`, `.txt`, `.pdf`).
+4. **Alpha Vantage API (`AlphaVantageTranscriptProvider`, Web UI Default):** If no transcript is uploaded or found locally, the Web UI defaults `TRANSCRIPT_PROVIDER` to `alpha_vantage` and queries Alpha Vantage's `EARNINGS_CALL_TRANSCRIPT` endpoint (probing up to the 4 most recent quarters). It captures `speaker`, `title`, and `content` turns while discarding Alpha Vantage `sentiment` scores, and records the source, fiscal quarter, and call date in `TranscriptAuditRecord` and the Investment Memo header.
+5. **Graceful Skip:** If `ALPHAVANTAGE_API_KEY` is unset or no transcript is available, transcript analysis is skipped cleanly and the memo is synthesized from SEC filings alone.
 
 ### 3. Run the Web Application
 
