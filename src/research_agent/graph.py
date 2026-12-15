@@ -128,26 +128,38 @@ def resolve_reasoning_effort(
     *,
     reasoning_effort: str | None = None,
 ) -> str | None:
-    """Resolve and validate the configured OpenRouter/OpenAI reasoning effort."""
-    raw = reasoning_effort
-    if not raw and stage:
-        stage_env = _STAGE_REASONING_ENV_VARS.get(stage)
-        if stage_env:
-            raw = os.getenv(stage_env)
-    if not raw:
-        raw = os.getenv("LLM_REASONING_EFFORT")
-    if not raw and stage:
-        raw = DEFAULT_STAGE_REASONING_EFFORT.get(stage)
+    """Resolve and validate the configured OpenRouter/OpenAI reasoning effort.
+
+    Precedence order:
+      1. Explicit ``reasoning_effort`` argument
+      2. Stage-specific env var (e.g. ``LLM_SYNTHESIS_REASONING_EFFORT``)
+      3. Global env var (``LLM_REASONING_EFFORT``)
+      4. Stage-specific default (e.g. ``DEFAULT_STAGE_REASONING_EFFORT``)
+    """
+    stage_env_var = _STAGE_REASONING_ENV_VARS.get(stage) if stage else None
+    stage_default = DEFAULT_STAGE_REASONING_EFFORT.get(stage) if stage else None
+
+    # Priority cascade: first non-empty value wins
+    raw = (
+        reasoning_effort
+        or (os.getenv(stage_env_var) if stage_env_var else None)
+        or os.getenv("LLM_REASONING_EFFORT")
+        or stage_default
+    )
+
     if not raw or not raw.strip():
         return None
+
     normalized = raw.strip().lower()
     if normalized in {"default", "unset", "auto"}:
         return None
+
     if normalized not in VALID_REASONING_EFFORTS:
         valid = ", ".join(sorted(VALID_REASONING_EFFORTS))
         raise ValueError(
             f"Invalid reasoning effort '{raw}'. Choose one of: {valid} (or 'default')."
         )
+
     return normalized
 
 
