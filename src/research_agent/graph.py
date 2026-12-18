@@ -194,10 +194,11 @@ def _get_llm(
     """Create a configured ``ChatOpenAI`` client from environment variables."""
     load_dotenv()
     resolved_model = model or os.getenv("DEFAULT_MODEL") or DEFAULT_MODEL_NAME
-    api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
-    base_url = os.getenv("OPENROUTER_BASE_URL") or (
-        DEFAULT_OPENROUTER_BASE_URL if os.getenv("OPENROUTER_API_KEY") else None
-    )
+    openrouter_key = os.getenv("OPENROUTER_API_KEY")
+    api_key = openrouter_key or os.getenv("OPENAI_API_KEY")
+
+    # If OpenRouter is being used, default to OpenRouter's URL unless overridden
+    base_url = os.getenv("OPENROUTER_BASE_URL") or (DEFAULT_OPENROUTER_BASE_URL if openrouter_key else None)
     resolved_max_tokens = (
         max_tokens
         if max_tokens is not None
