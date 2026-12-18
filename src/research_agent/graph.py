@@ -314,18 +314,18 @@ def _validate_structured_result[TModel: BaseModel](result: Any, schema: type[TMo
     return schema.model_validate(result)
 
 
-def _invoke_structured_once[TModel: BaseModel](
-    llm: Any,
+def _call_llm_structured[TModel: BaseModel](
+    client: Any,
     schema: type[TModel],
     messages: list[Any],
-    *,
     cancel_event: threading.Event | None = None,
 ) -> TModel:
-    """Invoke an LLM for structured output with fallback for strict schema rejections."""
+    """Execute structured output with automatic fallback for schema rejections."""
     _check_cancelled(cancel_event)
-    try:
-        structured_llm = llm.with_structured_output(schema)
-        result = structured_llm.invoke(messages)
+    
+    # 1. Primary: Use LangChain wrapper around native OpenAI Structured Outputs API, response_format={"type": "json_schema", "strict": true}
+    try:   
+        result = client.with_structured_output(schema).invoke(messages)
         _check_cancelled(cancel_event)
         return _validate_structured_result(result, schema)
     except ResearchCancelledError:
@@ -341,39 +341,42 @@ def _invoke_structured_once[TModel: BaseModel](
             primary_exc,
         )
 
-        try:
-            fallback_llm = llm.with_structured_output(schema, method="function_calling")
-            result = fallback_llm.invoke(messages)
-            _check_cancelled(cancel_event)
-            return _validate_structured_result(result, schema)
-        except ResearchCancelledError:
+    # 2. Fallback: Use Pydantic schema as a function-calling definition
+    try: 
+        result = client.with_structured_output(
+            schema, method="function_calling"
+        ).invoke(messages)
+        _check_cancelled(cancel_event)
+        return _validate_structured_result(result, schema)
+    except ResearchCancelledError:
+        raise
+    except Exception as secondary_exc:
+        if not isinstance(secondary_exc, TypeError) and not _is_schema_rejection_error(
+            secondary_exc
+        ):
             raise
-        except Exception as secondary_exc:
-            if not isinstance(secondary_exc, TypeError) and not _is_schema_rejection_error(
-                secondary_exc
-            ):
-                raise
-            _check_cancelled(cancel_event)
-            logger.warning(
-                "%s function_calling fallback failed (%s); retrying with raw JSON schema prompt.",
-                schema.__name__,
-                secondary_exc,
-            )
+        _check_cancelled(cancel_event)
+        logger.warning(
+            "%s function_calling fallback failed (%s); retrying with raw JSON schema prompt.",
+            schema.__name__,
+            secondary_exc,
+        )
 
-            schema_json = json.dumps(schema.model_json_schema(), indent=2)
-            json_messages = [
-                *messages,
-                HumanMessage(
-                    content=(
-                        "Respond ONLY with a single valid JSON object matching this exact "
-                        f"JSON Schema (no markdown commentary):\n{schema_json}"
-                    )
-                ),
-            ]
-            raw_response = llm.invoke(json_messages)
-            _check_cancelled(cancel_event)
-            payload = _extract_json_payload(raw_response)
-            return schema.model_validate_json(payload)
+    # 3. Last resort: Prompt-based raw JSON schema injection and manual parsing
+    schema_json = json.dumps(schema.model_json_schema(), indent=2)
+    json_messages = [
+        *messages,
+        HumanMessage(
+            content=(
+                "Respond ONLY with a single valid JSON object matching this exact "
+                f"JSON Schema (no markdown commentary):\n{schema_json}"
+            )
+        ),
+    ]
+    raw_response = client.invoke(json_messages)
+    _check_cancelled(cancel_event)
+    payload = _extract_json_payload(raw_response)
+    return schema.model_validate_json(payload)
 
 
 def _with_bumped_max_tokens(
@@ -401,62 +404,6 @@ def _with_bumped_max_tokens(
     return client, None
 
 
-def _invoke_with_token_retry[TModel: BaseModel](
-    llm: Any,
-    schema: type[TModel],
-    messages: list[Any],
-    *,
-    retry_on_token_limit: bool = True,
-    max_token_limit_retries: int = 2,
-    cancel_event: threading.Event | None = None,
-) -> TModel:
-    """Invoke structured output and retry with bumped ``max_tokens`` on token limits."""
-    current_client = llm
-    attempts = 0
-    while True:
-        _check_cancelled(cancel_event)
-        try:
-            return _invoke_structured_once(
-                current_client,
-                schema,
-                messages,
-                cancel_event=cancel_event,
-            )
-        except ResearchCancelledError:
-            raise
-        except Exception as exc:
-            if not _is_token_limit_error(exc):
-                raise
-            _check_cancelled(cancel_event)
-            if not retry_on_token_limit or attempts >= max_token_limit_retries:
-                logger.error(
-                    "%s structured output exhausted token-limit retries (%d/%d): %s",
-                    schema.__name__,
-                    attempts,
-                    max_token_limit_retries,
-                    exc,
-                )
-                raise
-            next_client, bumped = _with_bumped_max_tokens(current_client)
-            if bumped is None:
-                logger.error(
-                    "%s structured output hit token limit and client cannot bump max_tokens: %s",
-                    schema.__name__,
-                    exc,
-                )
-                raise
-            attempts += 1
-            logger.warning(
-                "%s structured output hit token limit; retrying with max_tokens=%d "
-                "(attempt %d/%d).",
-                schema.__name__,
-                bumped,
-                attempts,
-                max_token_limit_retries,
-            )
-            current_client = next_client
-
-
 def _client_model_label(client: Any, default: str = "primary") -> str:
     """Return a readable model identifier for logging."""
     model_name = getattr(client, "model_name", None) or getattr(client, "model", None)
@@ -473,41 +420,72 @@ def _invoke_structured[TModel: BaseModel](
     fallback_llm: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> TModel:
-    """Invoke structured output with token-limit retry and optional fallback model."""
-    _check_cancelled(cancel_event)
-    try:
-        return _invoke_with_token_retry(
-            llm,
-            schema,
-            messages,
-            retry_on_token_limit=retry_on_token_limit,
-            max_token_limit_retries=max_token_limit_retries,
-            cancel_event=cancel_event,
-        )
-    except ResearchCancelledError:
-        raise
-    except Exception as primary_exc:
-        if fallback_llm is None:
-            raise
-        if not retry_on_token_limit and _is_token_limit_error(primary_exc):
-            # Allow caller (e.g., transcript_analysis_node) to condense oversized prompt first.
-            raise
+    """Invoke structured output with token bumping and optional fallback model."""
+    active_client = llm
+    using_fallback = False
+    token_retries = 0
+
+    while True:
         _check_cancelled(cancel_event)
-        logger.warning(
-            "%s primary model '%s' failed (%s); falling back to '%s'.",
-            schema.__name__,
-            _client_model_label(llm),
-            primary_exc,
-            _client_model_label(fallback_llm, "fallback"),
-        )
-        return _invoke_with_token_retry(
-            fallback_llm,
-            schema,
-            messages,
-            retry_on_token_limit=True,
-            max_token_limit_retries=max_token_limit_retries,
-            cancel_event=cancel_event,
-        )
+        try:
+            return _call_llm_structured(
+                active_client,
+                schema,
+                messages,
+                cancel_event=cancel_event,
+            )
+        except ResearchCancelledError:
+            raise
+        except Exception as exc:
+            if _is_token_limit_error(exc):
+                _check_cancelled(cancel_event)
+                if not retry_on_token_limit and not using_fallback:
+                    # Allow caller (e.g., transcript_analysis_node) to condense prompt first.
+                    raise
+                if token_retries < max_token_limit_retries:
+                    next_client, bumped = _with_bumped_max_tokens(active_client)
+                    if bumped is not None:
+                        token_retries += 1
+                        logger.warning(
+                            "%s structured output hit token limit; retrying with max_tokens=%d "
+                            "(attempt %d/%d).",
+                            schema.__name__,
+                            bumped,
+                            token_retries,
+                            max_token_limit_retries,
+                        )
+                        active_client = next_client
+                        continue
+                    logger.error(
+                        "%s structured output hit token limit and client cannot bump "
+                        "max_tokens: %s",
+                        schema.__name__,
+                        exc,
+                    )
+                else:
+                    logger.error(
+                        "%s structured output exhausted token-limit retries (%d/%d): %s",
+                        schema.__name__,
+                        token_retries,
+                        max_token_limit_retries,
+                        exc,
+                    )
+
+            if fallback_llm is not None and not using_fallback:
+                _check_cancelled(cancel_event)
+                logger.warning(
+                    "%s primary model '%s' failed (%s); falling back to '%s'.",
+                    schema.__name__,
+                    _client_model_label(llm),
+                    exc,
+                    _client_model_label(fallback_llm, "fallback"),
+                )
+                active_client = fallback_llm
+                using_fallback = True
+                token_retries = 0
+                continue
+
+            raise
 
 
 def _resolve_llm(llm: Any | None, *, stage: str | None = None) -> Any:

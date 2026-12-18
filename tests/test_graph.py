@@ -1084,6 +1084,17 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
         )
     assert observed_max_tokens == [8192, 13192, 18192]
 
+    # Switching to fallback_llm resets token-bump retries for the fallback model.
+    observed_max_tokens.clear()
+    fallback_result = graph._invoke_structured(
+        _BumpingClient(max_tokens=8192, always_fail=True),
+        NormalizedFinancials,
+        [HumanMessage(content="Extract ACME")],
+        fallback_llm=_BumpingClient(max_tokens=8192, always_fail=False),
+    )
+    assert fallback_result == sample_fin
+    assert observed_max_tokens == [8192, 13192, 18192, 8192, 13192]
+
 
 def test_fallback_model_resolution_and_byok_failover(
     monkeypatch: pytest.MonkeyPatch,
