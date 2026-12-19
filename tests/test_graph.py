@@ -10,7 +10,7 @@ from pptx import Presentation
 from pptx.util import Inches
 from pydantic import BaseModel, ValidationError
 
-from research_agent import graph, tools
+from research_agent import graph, llm_client, tools
 from research_agent.compute_financials import (
     apply_financial_overrides,
     compute_derived_metrics,
@@ -816,9 +816,7 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
     assert final_state["final_memo"].overall_thesis_status == "BROKEN"
 
 
-def test_quarterly_takeaway_mode_when_thesis_text_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_quarterly_takeaway_mode_when_thesis_text_empty() -> None:
     # 1. Schema permits empty pillar_verdicts (default_factory) and UNSPECIFIED status
     default_memo = InvestmentMemo(
         ticker="LIVE",
@@ -832,12 +830,7 @@ def test_quarterly_takeaway_mode_when_thesis_text_empty(
     assert default_memo.pillar_verdicts == []
     assert default_memo.overall_thesis_status == "UNSPECIFIED"
 
-    # 2. End-to-end graph safeguard clears fabricated pillars if thesis_text is empty
-    monkeypatch.setattr(
-        graph,
-        "load_live_edgar_packet",
-        lambda ticker, **_kw: {"filing_text": f"Live packet for {ticker}"},
-    )
+    # 2. _thesis_synthesis_node safeguard clears fabricated pillars if thesis_text is empty
     fabricated_llm_memo = InvestmentMemo(
         ticker="LIVE",
         executive_summary="Strong revenue growth offset by SBC dilution (10-Q Note 7).",
@@ -854,21 +847,31 @@ def test_quarterly_takeaway_mode_when_thesis_text_empty(
     )
     mock_llm = _MockResearchLLM(memo=fabricated_llm_memo)
 
-    final_state = run_research("LIVE", thesis_text="", llm=mock_llm)
+    node_result = graph._thesis_synthesis_node(
+        {
+            "ticker": "LIVE",
+            "thesis_text": "",
+            "financials": _sample_financials(),
+            "transcript_analysis": _sample_transcript_analysis(),
+            "source_filings": [],
+            "audit_trail": [],
+            "errors": [],
+        },
+        llm=mock_llm,
+    )
 
-    assert final_state["errors"] == []
-    assert final_state["thesis_text"] == ""
-    assert final_state["final_memo"] is not None
-    assert final_state["final_memo"].overall_thesis_status == "UNSPECIFIED"
-    assert final_state["final_memo"].pillar_verdicts == []
-    assert final_state["final_memo"].executive_summary
-    assert len(final_state["final_memo"].key_financial_takeaways) == 5
+    assert "errors" not in node_result
+    assert node_result["thesis_text"] == ""
+    memo = node_result["final_memo"]
+    assert memo is not None
+    assert memo.overall_thesis_status == "UNSPECIFIED"
+    assert memo.pillar_verdicts == []
+    assert memo.executive_summary
+    assert len(memo.key_financial_takeaways) == 5
     assert "QUARTERLY TAKEAWAY MODE" in mock_llm.memo_inputs[0]
 
 
-def test_oversized_transcript_condensing_and_token_limit_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_oversized_transcript_condensing_and_token_limit_retry() -> None:
     # 1. Condenser keeps header + Q&A tail within budget on 60k-char Alpha Vantage-style transcripts
     header = "# AAPL - 2026Q4 Earnings Call Transcript"
     prep_turns = "\n\n".join(f"**CEO:** Prepared remark paragraph {i} " + ("word " * 40) for i in range(120))
@@ -881,16 +884,8 @@ def test_oversized_transcript_condensing_and_token_limit_retry(
     assert header in condensed
     assert "Q&A exchange 119" in condensed
 
-    # 2. transcript_analysis_node retries cleanly on token/length limit errors
-    monkeypatch.setattr(
-        graph,
-        "load_live_edgar_packet",
-        lambda ticker, **_kw: {"filing_text": f"Live packet for {ticker}", "source_filings": []},
-    )
-
-    sample_fin = _sample_financials()
+    # 2. _transcript_analysis_node retries cleanly on token/length limit errors
     sample_ta = _sample_transcript_analysis()
-    sample_memo = _sample_memo()
 
     class _TokenLimitRetryLLM:
         def __init__(self) -> None:
@@ -898,40 +893,32 @@ def test_oversized_transcript_condensing_and_token_limit_retry(
 
         def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
             parent = self
+            assert schema is TranscriptAnalysis
 
             class _Runner:
                 def invoke(self, messages: list[Any]) -> BaseModel:
-                    if schema is NormalizedFinancials:
-                        return sample_fin
-                    if schema is TranscriptAnalysis:
-                        prompt_len = sum(len(str(m.content)) for m in messages)
-                        parent.transcript_attempts.append(prompt_len)
-                        if len(parent.transcript_attempts) == 1:
-                            raise RuntimeError(
-                                "Could not parse response content as the length limit was reached"
-                            )
-                        return sample_ta
-                    if schema is InvestmentMemo:
-                        return sample_memo
-                    raise AssertionError(f"Unexpected schema {schema}")
+                    prompt_len = sum(len(str(m.content)) for m in messages)
+                    parent.transcript_attempts.append(prompt_len)
+                    if len(parent.transcript_attempts) == 1:
+                        raise RuntimeError(
+                            "Could not parse response content as the length limit was reached"
+                        )
+                    return sample_ta
 
             return _Runner()
 
     mock_llm = _TokenLimitRetryLLM()
-    state = run_research(
-        "AAPL",
-        thesis_text="",
-        transcript_text=long_transcript,
+    node_result = graph._transcript_analysis_node(
+        {"ticker": "AAPL", "transcript_text": long_transcript},
         llm=mock_llm,
     )
 
-    assert state["errors"] == []
+    assert "errors" not in node_result
     assert len(mock_llm.transcript_attempts) == 2
     assert mock_llm.transcript_attempts[1] < mock_llm.transcript_attempts[0]
-    assert state["transcript_analysis"] is not None
-    assert state["final_memo"] is not None
-    assert state["final_memo"].transcript_metadata is not None
-    assert state["final_memo"].transcript_metadata.quarter == "2026Q4"
+    assert node_result["transcript_analysis"] is not None
+    assert node_result["transcript_metadata"] is not None
+    assert node_result["transcript_metadata"].quarter == "2026Q4"
 
 
 def test_ytd_vs_3m_margin_calculations() -> None:
@@ -992,7 +979,7 @@ def test_ytd_vs_3m_margin_calculations() -> None:
 
 def test_reasoning_effort_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     """Per-stage reasoning effort defaults cleanly and honors env overrides."""
-    monkeypatch.setattr(graph, "load_dotenv", lambda: None)
+    monkeypatch.setattr(llm_client, "load_dotenv", lambda: None)
     for var in (
         "LLM_REASONING_EFFORT",
         "LLM_FINANCIAL_REASONING_EFFORT",
@@ -1005,9 +992,9 @@ def test_reasoning_effort_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
 
-    fin_llm = graph._get_llm(stage="financial")
-    tr_llm = graph._get_llm(stage="transcript")
-    syn_llm = graph._get_llm(stage="synthesis")
+    fin_llm = llm_client._get_llm(stage="financial")
+    tr_llm = llm_client._get_llm(stage="transcript")
+    syn_llm = llm_client._get_llm(stage="synthesis")
 
     assert fin_llm.extra_body == {"reasoning": {"effort": "low"}}
     assert tr_llm.extra_body == {"reasoning": {"effort": "low"}}
@@ -1015,22 +1002,22 @@ def test_reasoning_effort_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setenv("LLM_REASONING_EFFORT", "minimal")
     monkeypatch.setenv("LLM_SYNTHESIS_REASONING_EFFORT", "high")
-    assert graph._get_llm(stage="financial").extra_body == {"reasoning": {"effort": "minimal"}}
-    assert graph._get_llm(stage="synthesis").extra_body == {"reasoning": {"effort": "high"}}
+    assert llm_client._get_llm(stage="financial").extra_body == {"reasoning": {"effort": "minimal"}}
+    assert llm_client._get_llm(stage="synthesis").extra_body == {"reasoning": {"effort": "high"}}
 
     monkeypatch.setenv("LLM_FINANCIAL_REASONING_EFFORT", "default")
-    assert graph._get_llm(stage="financial").extra_body is None
+    assert llm_client._get_llm(stage="financial").extra_body is None
 
     monkeypatch.setenv("LLM_FINANCIAL_REASONING_EFFORT", "bogus")
     with pytest.raises(ValueError, match="Invalid reasoning effort"):
-        graph.resolve_reasoning_effort("financial")
+        llm_client.resolve_reasoning_effort("financial")
 
     # Non-OpenRouter endpoint uses top-level reasoning_effort instead of OpenRouter extra_body
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("LLM_FINANCIAL_REASONING_EFFORT", raising=False)
     monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
-    openai_llm = graph._get_llm(stage="financial")
+    openai_llm = llm_client._get_llm(stage="financial")
     assert openai_llm.extra_body is None
     assert openai_llm.reasoning_effort == "low"
 
@@ -1067,7 +1054,7 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
 
             return _Runner()
 
-    result = graph._invoke_structured(
+    result = llm_client._invoke_structured(
         _BumpingClient(max_tokens=8192),
         NormalizedFinancials,
         [HumanMessage(content="Extract ACME")],
@@ -1077,7 +1064,7 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
 
     observed_max_tokens.clear()
     with pytest.raises(RuntimeError, match="length limit"):
-        graph._invoke_structured(
+        llm_client._invoke_structured(
             _BumpingClient(max_tokens=8192, always_fail=True),
             NormalizedFinancials,
             [HumanMessage(content="Extract ACME")],
@@ -1086,7 +1073,7 @@ def test_invoke_structured_retries_with_bumped_max_tokens_on_length_error() -> N
 
     # Switching to fallback_llm resets token-bump retries for the fallback model.
     observed_max_tokens.clear()
-    fallback_result = graph._invoke_structured(
+    fallback_result = llm_client._invoke_structured(
         _BumpingClient(max_tokens=8192, always_fail=True),
         NormalizedFinancials,
         [HumanMessage(content="Extract ACME")],
@@ -1101,7 +1088,7 @@ def test_fallback_model_resolution_and_byok_failover(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Option B falls back to cheaper Gemini model when primary/BYOK fails."""
-    monkeypatch.setattr(graph, "load_dotenv", lambda: None)
+    monkeypatch.setattr(llm_client, "load_dotenv", lambda: None)
     for var in (
         "DEFAULT_MODEL",
         "FALLBACK_MODEL",
@@ -1116,24 +1103,24 @@ def test_fallback_model_resolution_and_byok_failover(
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
 
-    primary_fin, fallback_fin = graph._resolve_llm_with_fallback(None, stage="financial")
-    assert primary_fin.model_name == graph.DEFAULT_MODEL_NAME
+    primary_fin, fallback_fin = llm_client._resolve_llm_with_fallback(None, stage="financial")
+    assert primary_fin.model_name == llm_client.DEFAULT_MODEL_NAME
     assert fallback_fin is not None
-    assert fallback_fin.model_name == graph.DEFAULT_FALLBACK_MODEL_NAME
+    assert fallback_fin.model_name == llm_client.DEFAULT_FALLBACK_MODEL_NAME
     assert fallback_fin.extra_body == {"reasoning": {"effort": "low"}}
 
     monkeypatch.setenv("FALLBACK_MODEL", "google/gemini-3-flash-preview")
-    _, custom_fallback = graph._resolve_llm_with_fallback(None, stage="synthesis")
+    _, custom_fallback = llm_client._resolve_llm_with_fallback(None, stage="synthesis")
     assert custom_fallback is not None
     assert custom_fallback.model_name == "google/gemini-3-flash-preview"
     assert custom_fallback.extra_body == {"reasoning": {"effort": "medium"}}
 
     monkeypatch.setenv("FALLBACK_MODEL", "none")
-    _, disabled_fallback = graph._resolve_llm_with_fallback(None, stage="financial")
+    _, disabled_fallback = llm_client._resolve_llm_with_fallback(None, stage="financial")
     assert disabled_fallback is None
 
-    monkeypatch.setenv("FALLBACK_MODEL", graph.DEFAULT_MODEL_NAME)
-    _, same_model_fallback = graph._resolve_llm_with_fallback(None, stage="financial")
+    monkeypatch.setenv("FALLBACK_MODEL", llm_client.DEFAULT_MODEL_NAME)
+    _, same_model_fallback = llm_client._resolve_llm_with_fallback(None, stage="financial")
     assert same_model_fallback is None
 
     # End-to-end failover: primary raises BYOK 429 error; fallback completes cleanly
@@ -1168,7 +1155,7 @@ def test_fallback_model_resolution_and_byok_failover(
 
             return _Runner()
 
-    caplog.set_level("WARNING", logger="research_agent.graph")
+    caplog.set_level("WARNING", logger="research_agent.llm_client")
     state = run_research("ACME", llm=_FailingPrimaryClient())
 
     assert state["errors"] == []

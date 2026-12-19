@@ -21,11 +21,8 @@ from nicegui import Client, run, ui
 from nicegui.events import UploadEventArguments
 from pydantic import BaseModel
 
-from research_agent.graph import (
-    DEFAULT_MODEL_NAME,
-    ResearchCancelledError,
-    run_research,
-)
+from research_agent.graph import run_research
+from research_agent.llm_client import DEFAULT_MODEL_NAME, ResearchCancelledError
 from research_agent.schemas import InvestmentMemo, NormalizedFinancials, ResearchState
 from research_agent.tools import has_local_fixture
 
