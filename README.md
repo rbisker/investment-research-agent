@@ -68,15 +68,17 @@ investment-research-agent/
 │   └── widget_co/              # Synthetic 10-Q excerpt, transcript, and thesis
 ├── transcripts/                # Transcripts archive (e.g., PANW)
 ├── src/research_agent/
-│   ├── graph.py                # LangGraph DAG topology (fan-out / barrier fan-in)
+│   ├── __init__.py             # Package initialization & public surface
+│   ├── graph.py                # LangGraph DAG topology, nodes & streaming orchestration
+│   ├── llm_client.py           # OpenRouter/OpenAI factory, retries, fallback & cancellation
 │   ├── schemas.py              # Strict Pydantic contracts & ResearchState
 │   ├── compute_financials.py   # Deterministic Decimal EBIT/FCF compute engine
 │   ├── edgar_loader.py         # SEC EDGAR live packet builder & footnote extractor
-│   ├── transcript_loader.py    # Modular Alpha Vantage, local file & pluggable transcript providers
+│   ├── transcript_loader.py    # Modular Alpha Vantage, local cache & file transcript providers
 │   ├── skill_loader.py         # YAML frontmatter + Markdown parser for skills
 │   ├── tools.py                # Fixture loaders & document extraction helpers
-│   └── web_app.py              # NiceGUI web interface
-└── tests/                      # Pytest suite covering DAG, math, loaders & UI
+│   └── web_app.py              # NiceGUI web interface with console tab & run abort
+└── tests/                      # Pytest suite (DAG, math, progress, EDGAR, transcripts & UI)
 ```
 
 ---
@@ -130,7 +132,11 @@ When running a **Live SEC EDGAR Ticker** analysis, [`transcript_loader.py`](src/
 4. **Alpha Vantage API (`AlphaVantageTranscriptProvider`, Web UI Default):** If no transcript is uploaded or found locally, the Web UI defaults `TRANSCRIPT_PROVIDER` to `alpha_vantage` and queries Alpha Vantage's `EARNINGS_CALL_TRANSCRIPT` endpoint (probing up to the 4 most recent quarters). It captures `speaker`, `title`, and `content` turns while discarding Alpha Vantage `sentiment` scores, and records the source, fiscal quarter, and call date in `TranscriptAuditRecord` and the Investment Memo header.
 5. **Graceful Skip:** If `ALPHAVANTAGE_API_KEY` is unset or no transcript is available, transcript analysis is skipped cleanly and the memo is synthesized from SEC filings alone.
 
-### 3. Run the Web Application
+### 3. Run the Agent (Choose One Option)
+
+Choose either the interactive Web Application (**Option A**) or headless Python execution (**Option B**):
+
+#### Option A: Run & Use the Web Application
 
 Launch the local interactive NiceGUI dashboard:
 
@@ -138,11 +144,28 @@ Launch the local interactive NiceGUI dashboard:
 uv run python -m research_agent.web_app
 ```
 
-Then open `http://localhost:8080` in your web browser.
+Then open `http://localhost:8080` in your browser (override the port via `PORT`; local auto-reload on `.py` changes is enabled by default and automatically disabled when `RENDER=true` or `NICEGUI_RELOAD=false`).
 
-### 4. Run CLI Headless Research
+**Using the Dashboard:**
 
-Execute an end-to-end analysis directly via Python:
+1. **Choose a Source Mode in the Sidebar:**
+   - **Sample Company (Demo):** Select `ACME` or `WIDG` for instant evaluation using local fixtures (makes zero SEC EDGAR or Alpha Vantage requests).
+   - **Live SEC EDGAR Ticker:** Enter any US equity ticker (e.g., `AAPL`, `PANW`, `CRWD`) to ingest its latest Form 10-Q/10-K, footnotes, and same-quarter Item 2.02 Form 8-K. Runs halt early before LLM calls if a newer earnings 8-K has no filed 10-Q/10-K yet.
+2. **Add Optional Inputs (Live Mode Only):**
+   - **Optional Investment Thesis:** Paste thesis pillars and break triggers (typing or clicking the expand button opens a larger editor), or leave blank for **Quarterly Takeaway Mode**.
+   - **Optional Transcript (`.md` / `.txt`):** Upload a UTF-8 `.md`/`.txt` call transcript, or leave empty to check `transcripts/` and fall back to Alpha Vantage automatically (cached locally under `transcripts/.cache/`).
+3. **Execute or Abort a Run:**
+   - Click **Analyze Most Recent Quarter** to run the pipeline with live progress updates.
+   - Click **Abort Active Run** (appears in red while a run is active) to cancel execution at the next checkpoint.
+4. **Inspect Results Across Tabs:**
+   - **Memo & Takeaways:** Thesis status badge (`INTACT`, `AT-RISK`, `BROKEN`, or `UNSPECIFIED`), filing/transcript provenance headers, executive summary, pillar verdicts, takeaways, and follow-up questions.
+   - **House Financials:** GAAP Operating Income, House Adjusted EBIT, House Free Cash Flow, cash-flow period basis (`3M`, `6M_YTD`, `9M_YTD`), non-GAAP adjustments, and red flags.
+   - **Audit & Filings:** SEC filing provenance table, transcript metadata, execution audit log, raw JSON viewer, and **Export JSON** download.
+   - **Console:** Real-time pipeline milestones, application logs, LLM token-limit/fallback notices, and abort/error diagnostics.
+
+#### Option B: Run CLI Headless Research (Alternative to Web UI)
+
+Execute an end-to-end analysis directly via Python without launching the web dashboard:
 
 ```python
 from research_agent.graph import run_research
@@ -152,7 +175,7 @@ state = run_research(ticker="ACME")
 print(state["final_memo"].model_dump_json(indent=2))
 ```
 
-### 5. Run Verification & Tests
+### 4. Run Verification & Tests
 
 Run test suites and linting checks:
 
