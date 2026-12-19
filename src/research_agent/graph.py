@@ -110,7 +110,12 @@ def _prepare_transcript_for_analysis(
     transcript_text: str,
     max_chars: int = DEFAULT_MAX_TRANSCRIPT_CHARS,
 ) -> str:
-    """Condense oversized transcripts while preserving header, prepared highlights, and Q&A."""
+    """Condense oversized transcripts while preserving header, prepared remarks, and Q&A.
+
+    Allocates ~65% of the character budget to analyst Q&A when a Q&A section is
+    detected (or falls back to 35% head + 65% tail) so evasive-answer red flags
+    are retained within context/output budgets.
+    """
     if len(transcript_text) <= max_chars:
         return transcript_text
 
@@ -126,6 +131,7 @@ def _prepare_transcript_for_analysis(
         qa = body[qa_match.start() :].strip()
         qa_budget = int(budget * 0.65)
         qa_slice = _slice_at_line_boundary(qa, qa_budget)
+        # Reclaim unused Q&A budget so prepared remarks can expand when Q&A is short.
         prep_budget = budget - len(qa_slice)
         prep_slice = _slice_at_line_boundary(prepared, prep_budget)
         return f"{header}\n\n{prep_slice}{marker}{qa_slice}".strip()
@@ -134,6 +140,7 @@ def _prepare_transcript_for_analysis(
     tail_budget = budget - prep_budget
     prep_slice = _slice_at_line_boundary(body, prep_budget)
     tail_raw = body[-tail_budget:]
+    # Drop any partial first line in the tail slice.
     tail_slice = tail_raw.split("\n", 1)[1].strip() if "\n" in tail_raw else tail_raw
     return f"{header}\n\n{prep_slice}{marker}{tail_slice}".strip()
 
@@ -159,7 +166,12 @@ def _load_financial_context(
     ticker: str,
     state: ResearchState,
 ) -> tuple[str, list[FilingAuditRecord], list[str], str]:
-    """Load fixture or live SEC EDGAR documents along with provenance metadata."""
+    """Load fixture or live SEC EDGAR documents along with provenance metadata.
+
+    Reuses ``state['preloaded_edgar_packet']`` from ``run_research`` when present
+    to avoid hitting SEC EDGAR twice; falls back to loading live filings when
+    the compiled graph is invoked directly.
+    """
     if has_local_fixture(ticker):
         documents_text = fetch_financial_documents.invoke({"ticker": ticker})
         audit_entries = [f"Ingested local fixture financial documents for '{ticker}'."]
@@ -248,7 +260,12 @@ def _financial_analysis_node(
     llm: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Ingest filings and normalize financial figures using an LLM."""
+    """Ingest filings and normalize financial figures using an LLM.
+
+    Loads the ``non-gaap-adjustments`` skill and SEC/fixture documents, extracts
+    ``NormalizedFinancials`` via structured output, and clears the transient
+    ``preloaded_edgar_packet`` payload once consumed.
+    """
     ticker = state["ticker"].strip().upper()
     fallback_fields: dict[str, Any] = {
         "financials": None,
@@ -273,6 +290,7 @@ def _financial_analysis_node(
         return {
             "financials": financials,
             "source_filings": source_filings,
+            # Drop large raw filing text from state after extraction completes.
             "preloaded_edgar_packet": None,
             "audit_trail": audit_entries,
         }
@@ -311,7 +329,12 @@ def _resolve_node_transcript(
     state: ResearchState,
     ticker: str,
 ) -> tuple[str, TranscriptAuditRecord | None]:
-    """Resolve transcript text and audit metadata from state or configured provider."""
+    """Resolve transcript text and audit metadata from state or configured provider.
+
+    When ``state['transcript_text']`` is ``None`` (direct graph invocation outside
+    ``run_research``), delegates to ``load_transcript_with_metadata``. When inline
+    text is supplied without metadata, infers quarter/date headers directly.
+    """
     raw_transcript = state.get("transcript_text")
     raw_meta = state.get("transcript_metadata")
     transcript_metadata = (
@@ -404,7 +427,12 @@ def _transcript_analysis_node(
     llm: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Analyze earnings call transcripts for hedging, evasion, and Q&A signals."""
+    """Analyze earnings call transcripts for hedging, evasion, and Q&A signals.
+
+    Skips LLM execution cleanly when no transcript text is available. On an
+    initial token-limit failure, condenses the transcript further and bumps
+    output ``max_tokens`` before retrying with stricter conciseness instructions.
+    """
     ticker = state["ticker"].strip().upper()
     try:
         _check_cancelled(cancel_event)
@@ -632,7 +660,12 @@ def _apply_memo_safeguards(
     source_filings: list[FilingAuditRecord],
     transcript_metadata: TranscriptAuditRecord | None,
 ) -> InvestmentMemo:
-    """Enforce deterministic provenance propagation and thesis roll-up rules."""
+    """Enforce deterministic provenance propagation and thesis roll-up rules.
+
+    Guarantees SEC/transcript provenance cannot be altered by the LLM, forces
+    ``UNSPECIFIED`` with empty pillars in Quarterly Takeaway Mode, and applies
+    ``derive_overall_thesis_status`` deterministically across pillar verdicts.
+    """
     memo_updates: dict[str, Any] = {
         "source_filings": source_filings,
         "transcript_metadata": transcript_metadata,
@@ -653,7 +686,12 @@ def _thesis_synthesis_node(
     llm: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Synthesize normalized financials and transcript signals into an InvestmentMemo."""
+    """Synthesize normalized financials and transcript signals into an InvestmentMemo.
+
+    Executes once after both parallel branches converge, selects Thesis Mode vs.
+    Quarterly Takeaway Mode based on ``thesis_text``, checks for 14-day filing vs.
+    call date gaps, and enforces deterministic memo safeguards.
+    """
     ticker = state["ticker"].strip().upper()
     try:
         _check_cancelled(cancel_event)
@@ -734,7 +772,13 @@ def build_research_graph(
     *,
     cancel_event: threading.Event | None = None,
 ):
-    """Build and compile the 4-node parallel fan-out / barrier fan-in LangGraph."""
+    """Build and compile the 4-node parallel fan-out / barrier fan-in LangGraph.
+
+    Wires ``financial_analysis_node -> compute_financials_node`` in parallel with
+    ``transcript_analysis_node``, converging via a single barrier edge into
+    ``thesis_synthesis_node``. Explicit node names are required alongside
+    ``functools.partial`` callables.
+    """
     builder = StateGraph(ResearchState)
 
     builder.add_node(
@@ -899,13 +943,20 @@ def run_research(
     cancel_event: threading.Event | None = None,
     llm: Any | None = None,
 ) -> ResearchState:
-    """Execute the multi-agent research graph for ``ticker`` and return final state."""
+    """Execute the multi-agent research pipeline for ``ticker`` and return final state.
+
+    Preloads live SEC EDGAR filings (checking for pending 10-Q/10-K releases early
+    to avoid wasted transcript/LLM work), resolves transcripts with quarter hints,
+    and runs the compiled LangGraph via ``invoke`` or streaming ``updates`` when
+    progress reporting is active.
+    """
     _check_cancelled(cancel_event)
     normalized_ticker = ticker.strip().upper()
 
     progress_cb = on_progress
     if progress_cb is None and show_progress:
         def _default_printer(pct: int, message: str) -> None:
+            """Print progress updates to stdout when ``show_progress=True``."""
             print(f"[{pct}%] {message}", flush=True)
 
         progress_cb = _default_printer

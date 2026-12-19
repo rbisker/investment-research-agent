@@ -115,7 +115,13 @@ def resolve_fallback_model(
     primary_model: str | None = None,
     is_openrouter: bool = True,
 ) -> str | None:
-    """Resolve optional fallback model slug used when the primary model/BYOK fails."""
+    """Resolve the optional fallback model slug used when the primary model fails.
+
+    Checks ``FALLBACK_MODEL`` / ``LLM_FALLBACK_MODEL`` environment variables
+    first (treating ``none``/``off``/``false``/``disabled`` as disabled), then
+    defaults to ``DEFAULT_FALLBACK_MODEL_NAME`` on OpenRouter endpoints. Returns
+    ``None`` when no fallback is configured or if it matches ``primary_model``.
+    """
     explicit = os.getenv("FALLBACK_MODEL") or os.getenv("LLM_FALLBACK_MODEL")
     if explicit is not None:
         cleaned = explicit.strip()
@@ -159,7 +165,11 @@ def _get_llm(
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
 ) -> ChatOpenAI:
-    """Create a configured ``ChatOpenAI`` client from environment variables."""
+    """Create a configured ``ChatOpenAI`` client from environment variables.
+
+    Resolves model slug, API key/base URL (OpenRouter vs. OpenAI), output token
+    limit, timeout/retry settings, and per-stage reasoning effort.
+    """
     load_dotenv()
     resolved_model = model or os.getenv("DEFAULT_MODEL") or DEFAULT_MODEL_NAME
     api_key, base_url, is_openrouter = _resolve_provider_endpoint()
@@ -182,6 +192,7 @@ def _get_llm(
     if base_url:
         kwargs["base_url"] = base_url
     if resolved_effort is not None:
+        # OpenRouter expects reasoning config inside extra_body; native OpenAI accepts reasoning_effort.
         if is_openrouter:
             kwargs["extra_body"] = {"reasoning": {"effort": resolved_effort}}
         else:
@@ -195,11 +206,16 @@ def _resolve_llm_with_fallback(
     *,
     stage: str | None = None,
 ) -> tuple[Any, Any | None]:
-    """Return ``(primary_client, fallback_client)`` for a pipeline stage."""
+    """Return ``(primary_client, fallback_client)`` for a pipeline stage.
+
+    When an injected ``llm`` test double or custom client is supplied, respects
+    its optional ``fallback_llm`` attribute directly without reading env config.
+    """
     if llm is not None:
         return llm, getattr(llm, "fallback_llm", None)
 
     primary = _get_llm(stage=stage)
+    # Inspect primary's resolved base URL rather than re-reading env blindly.
     client_base = getattr(primary, "openai_api_base", None)
     if client_base is not None:
         is_openrouter = _is_openrouter_endpoint(client_base)
@@ -217,7 +233,7 @@ def _resolve_llm_with_fallback(
 
 
 def _is_token_limit_error(exc: Exception) -> bool:
-    """Return True if an LLM failure was caused by input/output token limits."""
+    """Return True if an exception indicates input context or output length exhaustion."""
     exc_name = type(exc).__name__.lower()
     if "length" in exc_name and ("finish" in exc_name or "token" in exc_name):
         return True
@@ -226,7 +242,8 @@ def _is_token_limit_error(exc: Exception) -> bool:
 
 
 def _is_schema_rejection_error(exc: Exception) -> bool:
-    """Return True if an LLM error looks like strict JSON schema rejection."""
+    """Return True if a provider rejected strict JSON Schema / tool-calling parameters."""
+    # Providers often return HTTP 400 when strict structured_output features are unsupported.
     if getattr(exc, "status_code", None) == 400:
         return True
     message = str(exc).lower()
@@ -234,9 +251,10 @@ def _is_schema_rejection_error(exc: Exception) -> bool:
 
 
 def _extract_json_payload(raw_response: Any) -> str:
-    """Extract a JSON object string from an LLM message or raw string."""
+    """Extract a raw JSON object string from an LLM response or fenced markdown block."""
     content = getattr(raw_response, "content", raw_response)
     if isinstance(content, list):
+        # Handle multi-part content blocks returned by some chat-completion wrappers.
         text_parts = [
             part.get("text", "") if isinstance(part, dict) else str(part)
             for part in content
@@ -250,6 +268,7 @@ def _extract_json_payload(raw_response: Any) -> str:
     if fence_match:
         return fence_match.group(1).strip()
 
+    # Fallback: slice between the outermost braces if commentary surrounds JSON.
     start_idx = text.find("{")
     end_idx = text.rfind("}")
     if start_idx != -1 and end_idx > start_idx:
@@ -258,7 +277,7 @@ def _extract_json_payload(raw_response: Any) -> str:
 
 
 def _validate_structured_result[TModel: BaseModel](result: Any, schema: type[TModel]) -> TModel:
-    """Coerce dict or Pydantic result into ``schema``."""
+    """Validate and coerce an already-parsed model instance or raw dict into ``schema``."""
     if isinstance(result, schema):
         return result
     return schema.model_validate(result)
@@ -270,7 +289,12 @@ def _call_llm_structured[TModel: BaseModel](
     messages: list[Any],
     cancel_event: threading.Event | None = None,
 ) -> TModel:
-    """Execute structured output with automatic fallback for schema rejections."""
+    """Execute a single structured LLM attempt with 3-tier schema compatibility fallback.
+
+    Tries native strict JSON Schema output first, falls back to
+    ``method='function_calling'`` on schema rejection, and finally injects the
+    JSON Schema into a plain prompt if tool calling is also rejected.
+    """
     _check_cancelled(cancel_event)
 
     # 1. Primary: native OpenAI/OpenRouter strict JSON Schema structured output
@@ -334,13 +358,19 @@ def _with_bumped_max_tokens(
     *,
     cap: int | None = None,
 ) -> tuple[Any, int | None]:
-    """Return ``(updated_client, new_max_tokens)`` if ``client`` supports bumping ``max_tokens``."""
+    """Return ``(updated_client, new_max_tokens)`` if ``client`` can raise ``max_tokens``.
+
+    Increases the current token limit by at least 30% or +5,000 tokens up to
+    ``cap`` (default ``LLM_MAX_TOKENS_CAP``). Returns ``(client, None)`` when
+    already at cap or when the client object is not copyable/bindable.
+    """
     max_cap = (
         cap
         if cap is not None
         else int(os.getenv("LLM_MAX_TOKENS_CAP", str(DEFAULT_LLM_MAX_TOKENS_CAP)))
     )
     current = getattr(client, "max_tokens", None)
+    # Exclude booleans since bool subclasses int in Python.
     if not isinstance(current, int) or isinstance(current, bool) or current <= 0:
         return client, None
     effective_cap = max(max_cap, current)
@@ -364,8 +394,16 @@ def _invoke_structured[TModel: BaseModel](
     fallback_llm: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> TModel:
-    """Invoke structured output with token bumping and optional fallback model."""
+    """Invoke structured output with token-limit retries and optional fallback model.
+
+    Handles up to ``max_token_limit_retries`` output-token bumps per model. When
+    ``retry_on_token_limit=False`` on the primary model, token-limit failures
+    propagate immediately so callers (e.g. transcript analysis) can condense prompts
+    first. Any non-cancellation primary failure triggers a one-time switch to
+    ``fallback_llm`` when provided.
+    """
     active_client = llm
+    # Track fallback explicitly; token bumps replace active_client via model_copy().
     using_fallback = False
     token_retries = 0
 
