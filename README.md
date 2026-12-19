@@ -36,6 +36,23 @@ Built with **LangGraph**, **Pydantic v2**, and **NiceGUI**.
 
 ---
 
+## LangGraph Architecture
+
+The pipeline in [`src/research_agent/graph.py`](src/research_agent/graph.py) compiles a 4-node `StateGraph(ResearchState)` with parallel fan-out from `START` and a barrier fan-in before `END`:
+
+
+```mermaid
+flowchart LR
+    START(["START"]) --> FIN["financial_analysis_node\n(LLM: SEC Filings & non-GAAP skill -> NormalizedFinancials)"]
+    START --> TR["transcript_analysis_node\n(LLM: Earnings Call & red-flags skill -> TranscriptAnalysis,\nor skips if no transcript)"]
+    FIN --> COMP["compute_financials_node\n(Deterministic Python Decimal: EBIT/FCF math, house rules & overrides)"]
+    COMP --> SYN["thesis_synthesis_node\n(Barrier Fan-In LLM: Thesis Pressure-Test / Quarterly Takeaways -> InvestmentMemo)"]
+    TR --> SYN
+    SYN --> END_NODE(["END"])
+```
+
+---
+
 ## Project Structure
 
 ```text
