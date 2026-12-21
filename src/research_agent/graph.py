@@ -380,7 +380,8 @@ def _build_transcript_messages(
             f"{skill_prompt}\n\n"
             "You are executing the Earnings Transcript Red-Flag step of an "
             "institutional equity research workflow. Extract verbatim quotes, "
-            "speaker attributions, hedging/evasive Q&A signals, and unanswered "
+            "speaker attributions, hedging/evasive Q&A signals, withdrawn or "
+            "reduced-frequency metrics (`WITHDRAWN_METRIC`), and unanswered "
             f"analyst questions.{meta_note}\n\n{concise_rule}"
         )
     )
@@ -601,7 +602,8 @@ def _build_synthesis_messages(
             "`key_financial_takeaways` (5-7 concrete, citation-backed bullets covering "
             "GAAP vs. House EBIT/FCF bridges, ASC 350-40/SBC/restructuring impacts, "
             "gross margin & RPO/working-capital trends, and transcript tone/guidance/"
-            "evasive Q&A signals if present), and `recommended_follow_up_questions`."
+            "withdrawn-metric/evasive Q&A signals if present), and "
+            "`recommended_follow_up_questions`."
         )
         thesis_section = (
             "NOT PROVIDED — operating in Quarterly Takeaway Mode "

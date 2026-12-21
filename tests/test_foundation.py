@@ -54,6 +54,7 @@ def test_get_skill_prompt_returns_body_and_rejects_unknown() -> None:
 
     earnings_prompt = get_skill_prompt("earnings-red-flags")
     assert "Prepared Remarks vs. Q&A" in earnings_prompt
+    assert "WITHDRAWN_METRIC" in earnings_prompt
 
     thesis_prompt = get_skill_prompt("thesis-pressure-test")
     assert "INTACT" in thesis_prompt
@@ -121,14 +122,21 @@ def test_pydantic_schemas_validate_sample_payloads() -> None:
     signal = TranscriptSignal(
         topic="Net Dollar Retention",
         signal_type="EVASIVE_QA",
-        quote="we aren't breaking out exact NDR quarterly going forward",
-        speaker="Elena Vance (CEO)",
+        quote="Rather than focusing on a single trailing point metric like NDR...",
+        speaker="Marcus Chen (CFO)",
         analytical_implication="Refusal to disclose prior headline KPI suggests NDR fell below 115%.",
+    )
+    withdrawn_signal = TranscriptSignal(
+        topic="Quarterly Subscriber Additions",
+        signal_type="WITHDRAWN_METRIC",
+        quote="Starting next year, we will no longer provide quarterly subscriber numbers.",
+        speaker="Elena Vance (CEO)",
+        analytical_implication="Discontinuing recurring unit KPI reduces visibility into subscriber churn.",
     )
     transcript_analysis = TranscriptAnalysis(
         ticker="ACME",
         overall_tone_shift="DETERIORATING",
-        signals=[signal],
+        signals=[signal, withdrawn_signal],
         unanswered_analyst_questions=["What was exact Q3 2026 Net Dollar Retention?"],
     )
 
@@ -173,6 +181,15 @@ def test_pydantic_schemas_reject_invalid_literals_and_extra_fields() -> None:
             treatment="INVALID_TREATMENT",  # type: ignore[arg-type]
             rationale="Invalid",
             filing_citation="Note 7",
+        )
+
+    with pytest.raises(ValidationError):
+        TranscriptSignal(
+            topic="Subscriber Additions",
+            signal_type="INVALID_SIGNAL_TYPE",  # type: ignore[arg-type]
+            quote="No longer disclosing quarterly subscribers.",
+            speaker="CEO",
+            analytical_implication="Invalid literal check.",
         )
 
     with pytest.raises(ValidationError):

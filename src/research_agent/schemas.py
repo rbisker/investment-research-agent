@@ -129,9 +129,18 @@ class TranscriptSignal(BaseModel):
         "HEDGING_LANGUAGE",
         "EVASIVE_QA",
         "GUIDANCE_CAVEAT",
+        "WITHDRAWN_METRIC",
     ] = Field(
         ...,
-        description="Classification of management's communication pattern.",
+        description=(
+            "Classification of management's communication pattern: "
+            "'BULLISH_CONFIRMATION' for specific quantitative or operational wins backed by KPIs, "
+            "'HEDGING_LANGUAGE' for qualitative caveats or softened phrasing replacing hard metrics, "
+            "'EVASIVE_QA' for dodged, pivoted, or partially answered analyst questions, "
+            "'GUIDANCE_CAVEAT' for conditional, wide, or macro-hedged forward outlook framing, or "
+            "'WITHDRAWN_METRIC' when management discontinues or reduces the reporting frequency of a "
+            "previously disclosed metric."
+        ),
     )
     quote: str = Field(..., description="Verbatim excerpt from the earnings transcript.")
     speaker: str = Field(..., description="Name and/or title of the speaker (e.g., 'CFO').")

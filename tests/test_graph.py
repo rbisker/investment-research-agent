@@ -165,10 +165,10 @@ def _sample_transcript_analysis() -> TranscriptAnalysis:
         signals=[
             TranscriptSignal(
                 topic="Net Dollar Retention",
-                signal_type="EVASIVE_QA",
+                signal_type="WITHDRAWN_METRIC",
                 quote="we aren't breaking out exact NDR quarterly going forward",
                 speaker="Elena Vance (CEO)",
-                analytical_implication="Signals NDR slipped below 115%.",
+                analytical_implication="Discontinuing quarterly NDR reporting signals NDR slipped below 115%.",
             )
         ],
         unanswered_analyst_questions=["What was exact Q3 2026 NDR?"],

@@ -18,7 +18,7 @@ Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnin
 2. **Hunt Actively for Disconfirming Evidence**
    - Adopt an adversarial investment-committee mindset: actively search both `NormalizedFinancials` and `TranscriptAnalysis` for data that falsifies or undermines each pillar.
    - Never accept management non-GAAP adjustments at face value when testing operating leverage or FCF pillars; evaluate against `house_adjusted_ebit`, `house_free_cash_flow`, and working-capital trends (`extra_metrics` and `accounting_red_flags`).
-   - Pair quantitative deterioration (e.g., rising DSO, recurring restructuring, SBC drag) with qualitative signals (e.g., `EVASIVE_QA`, `HEDGING_LANGUAGE` on NDR or pricing).
+   - Pair quantitative deterioration (e.g., rising DSO, recurring restructuring, SBC drag) with qualitative signals (e.g., `EVASIVE_QA`, `WITHDRAWN_METRIC`, `HEDGING_LANGUAGE` on NDR, subscriber/unit KPIs, or pricing).
 
 3. **Grade Each Pillar Rigorously**
    - `INTACT`: Primary-source quantitative KPIs and management commentary confirm the original assumption with no material contradictions or break triggers met.
@@ -41,7 +41,7 @@ Synthesize the normalized financial analysis (`NormalizedFinancials`) and earnin
      - GAAP vs. House EBIT and Free Cash Flow bridges (`house_adjusted_ebit`, `house_free_cash_flow`, and cash flow period basis such as `3M` vs. `9M_YTD`),
      - ASC 350-40 capitalized software, SBC intensity (% of revenue), and restructuring recurrence impacts,
      - Gross margin trajectory, RPO/deferred revenue momentum, and working-capital trends (DSO, AR vs. revenue growth, unbilled receivables), and
-     - Earnings call tone, guidance caveats, and evasive Q&A signals (when `TranscriptAnalysis` is present).
+     - Earnings call tone, guidance caveats, withdrawn/less-frequent metrics (`WITHDRAWN_METRIC`), and evasive Q&A signals (when `TranscriptAnalysis` is present).
      - **Cash Flow Period & Math Reconciliation Rules:**
        - When `extra_metrics["cash_flow_period_basis"]` is `"6M_YTD"`, `"9M_YTD"`, or `"12M_YTD"`, `house_free_cash_flow` and `house_fcf_margin_pct` reflect cumulative YTD figures (`YTD OCF + YTD CapEx + YTD Capitalized Software - YTD SBC`, divided by `revenue_ytd_millions`), whereas `gaap_operating_income`, `house_adjusted_ebit`, and quarterly 8-K headline FCF/OCF figures are 3-month standalone and exclude SBC.
        - **Never** treat a YTD `house_free_cash_flow` that is lower than a 3-month management Non-GAAP FCF headline as a calculation error or unreconciled period mismatch when `cash_flow_period_basis` is YTD and YTD SBC was deducted—explicitly note both the YTD period basis and the YTD SBC deduction alongside the 3-month pre-SBC management figure.
