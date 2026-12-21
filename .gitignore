@@ -7,3 +7,4 @@ __pycache__/
 scratch/
 smoke-output/
 transcripts/.cache/
+docs/

@@ -1,4 +1,4 @@
-# Quarterly Investment Research Memo Generator 
+# Quarterly Investment Research Memo Generation Agent
 
 An autonomous multi-agent equity research pipeline that reviews an analyzes quarterly earnings results.  Enforces hedge-fund-level accounting discipline, audits management non-GAAP add-backs, detects executive evasiveness in earnings call transcripts, and pressure-tests investment theses against primary sources.
 
