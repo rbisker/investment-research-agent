@@ -14,8 +14,9 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
+from research_agent.schemas import DEFAULT_MODEL_NAME, ResearchCancelledError
+
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
 DEFAULT_FALLBACK_MODEL_NAME = "google/gemini-2.5-flash"
 DEFAULT_LLM_MAX_TOKENS = 8_192
 DEFAULT_LLM_MAX_TOKENS_CAP = 32_768
@@ -61,10 +62,6 @@ _SCHEMA_REJECTION_MARKERS: tuple[str, ...] = (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class ResearchCancelledError(Exception):
-    """Raised when an active research run is aborted by user request."""
 
 
 def _check_cancelled(cancel_event: threading.Event | None) -> None:

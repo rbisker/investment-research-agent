@@ -4,10 +4,10 @@ services:
     runtime: python
     plan: free
     region: virginia
-    branch: main
+    branch: render-low-mem
     autoDeploy: true
     buildCommand: pip install --upgrade pip uv && uv sync --frozen --no-dev
-    startCommand: uv run python -m research_agent.web_app
+    startCommand: .venv/bin/python -m research_agent.web_app
     healthCheckPath: /
     envVars:
       - key: PYTHON_VERSION

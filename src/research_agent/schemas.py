@@ -8,6 +8,13 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+DEFAULT_MODEL_NAME = "google/gemini-4-hydrogen"
+
+
+class ResearchCancelledError(Exception):
+    """Raised when an active research run is aborted by user request."""
+
+
 ThesisStatus = Literal["INTACT", "AT-RISK", "BROKEN"]
 OverallThesisStatus = Literal["INTACT", "AT-RISK", "BROKEN", "UNSPECIFIED"]
 

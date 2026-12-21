@@ -1024,3 +1024,110 @@ def test_10q_diff_filters_boilerplate_risks_includes_only_new_risks_and_ignores_
         "0001-26-00",
     }
 
+
+def test_clear_edgar_runtime_caches_clears_edgar_attrs_and_disk_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[bool] = []
+
+    class _FakeEdgarMod:
+        @staticmethod
+        def clear_cache(*, dry_run: bool = True) -> dict[str, int]:
+            calls.append(dry_run)
+            return {"files_deleted": 0, "bytes_freed": 0, "errors": 0}
+
+    # Simulated edgartools module object vs test double
+    class _FakeNativeEdgarFiling:
+        __module__ = "edgar._filings"
+
+        def __init__(self) -> None:
+            self.accession_no = "0001-26-01"
+            self._xbrl = object()
+            self._document = object()
+            self._html = "<html>huge</html>"
+
+    native_obj = _FakeNativeEdgarFiling()
+    test_fake = _FakeTenQFiling({"dummy": True})
+
+    edgar_loader._clear_edgar_runtime_caches(_FakeEdgarMod(), native_obj, test_fake)
+
+    assert calls == [False]
+    assert native_obj.accession_no == "0001-26-01"
+    assert "_xbrl" not in native_obj.__dict__
+    assert "_document" not in native_obj.__dict__
+    assert "_html" not in native_obj.__dict__
+    # Test fakes outside edgar.* module keep their attributes intact.
+    assert test_fake._obj == {"dummy": True}
+
+
+def test_load_live_edgar_packet_subprocess_roundtrip_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json as json_mod
+    import threading
+    from pathlib import Path
+
+    from research_agent.schemas import FilingAuditRecord, ResearchCancelledError
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            out_idx = cmd.index("--output") + 1
+            self.output_path = Path(cmd[out_idx])
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("INFO | research_agent.edgar_loader | Fetching ORCL\n")
+            self.returncode = 0
+            self._polls = 0
+
+        def poll(self) -> int | None:
+            self._polls += 1
+            if self._polls >= 1:
+                envelope = {
+                    "status": "ok",
+                    "packet": {
+                        "filing_text": "packet text",
+                        "filing_diff_text": "diff text",
+                        "compared_filings": ["10-Q (Period 2026-08-31)"],
+                        "compared_source_filings": [
+                            FilingAuditRecord(
+                                form="10-Q",
+                                filing_date="2026-09-11",
+                                period_of_report="2026-08-31",
+                                accession_number="0001-26-01",
+                            ).model_dump(mode="json")
+                        ],
+                        "source_filings": [
+                            FilingAuditRecord(
+                                form="10-Q",
+                                filing_date="2026-12-15",
+                                period_of_report="2026-11-30",
+                                accession_number="0001-26-02",
+                            ).model_dump(mode="json")
+                        ],
+                        "warnings": [],
+                        "ticker": "ORCL",
+                        "period_of_report": "2026-11-30",
+                        "filing_date": "2026-12-15",
+                        "fiscal_quarter": "2027Q2",
+                        "period_basis": "3M IS + 6M YTD CF",
+                        "cash_flow_period_basis": "6M_YTD",
+                    },
+                }
+                self.output_path.write_text(json_mod.dumps(envelope), encoding="utf-8")
+                return 0
+            return None
+
+    monkeypatch.setattr(edgar_loader.subprocess, "Popen", _FakePopen)
+    logged: list[str] = []
+    packet = edgar_loader.load_live_edgar_packet_subprocess("ORCL", on_log_line=logged.append)
+    assert packet["ticker"] == "ORCL"
+    assert isinstance(packet["source_filings"][0], FilingAuditRecord)
+    assert isinstance(packet["compared_source_filings"][0], FilingAuditRecord)
+    assert any("Fetching ORCL" in line for line in logged)
+
+    # Pre-cancelled event aborts before spawning worker
+    cancelled = threading.Event()
+    cancelled.set()
+    with pytest.raises(ResearchCancelledError):
+        edgar_loader.load_live_edgar_packet_subprocess("ORCL", cancel_event=cancelled)
+

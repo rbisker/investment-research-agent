@@ -8,8 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import tool
-from pptx import Presentation
-from pypdf import PdfReader
 
 DEFAULT_FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
 
@@ -85,6 +83,8 @@ def has_local_fixture(
 
 def extract_pdf_text(file_path: Path) -> str:
     """Extract text page-by-page from a PDF file with ``[Page N]`` prefixes."""
+    from pypdf import PdfReader
+
     reader = PdfReader(str(file_path))
     chunks: list[str] = []
     for page_num, page in enumerate(reader.pages, start=1):
@@ -122,6 +122,8 @@ def _extract_pptx_shape_lines(shape: Any) -> list[str]:
 
 def extract_pptx_text(file_path: Path) -> str:
     """Extract text, tables, and speaker notes from a PPTX deck with ``[Slide N]`` prefixes."""
+    from pptx import Presentation
+
     presentation = Presentation(str(file_path))
     chunks: list[str] = []
 

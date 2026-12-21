@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import difflib
+import gc
+import json
 import logging
 import os
+import queue
 import re
+import subprocess
+import sys
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -15,7 +22,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from research_agent.schemas import FilingAuditRecord
+from research_agent.schemas import FilingAuditRecord, ResearchCancelledError
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +185,50 @@ def _import_edgar() -> Any:
     import edgar
 
     return edgar
+
+
+def _clear_edgar_runtime_caches(edgar_mod: Any, *objects: Any) -> None:
+    """Release heavy parsed attributes on ``edgar`` objects, clear LRU caches, and run GC."""
+    for obj in objects:
+        if obj is None:
+            continue
+        module_name = getattr(type(obj), "__module__", "")
+        if not module_name.startswith("edgar"):
+            continue
+        obj_dict = getattr(obj, "__dict__", None)
+        if isinstance(obj_dict, dict):
+            for attr in (
+                "_obj",
+                "_xbrl",
+                "_document",
+                "_html",
+                "_markdown",
+                "_text",
+                "_attachments",
+                "_sgml",
+            ):
+                obj_dict.pop(attr, None)
+
+    clear_fn = getattr(edgar_mod, "clear_cache", None)
+    if callable(clear_fn):
+        try:
+            clear_fn(dry_run=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("edgar.clear_cache failed during cleanup: %s", exc)
+
+    for mod_name, mod in list(sys.modules.items()):
+        if not mod_name.startswith("edgar") or mod is None:
+            continue
+        for fn_name in ("get_filing_by_accession", "_get_cached_filings", "cached_search"):
+            fn = getattr(mod, fn_name, None)
+            cache_clear = getattr(fn, "cache_clear", None)
+            if callable(cache_clear):
+                try:
+                    cache_clear()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("cache_clear failed on %s.%s: %s", mod_name, fn_name, exc)
+
+    gc.collect()
 
 
 def configure_edgar_identity() -> str:
@@ -1081,6 +1132,8 @@ def build_live_filing_diff_packet(
     latest_obj: Any,
     *,
     max_total_chars: int = 30000,
+    current_sections: dict[str, tuple[str, str]] | None = None,
+    edgar_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Build deterministic stdlib ``difflib`` redlines against prior 10-Q / 10-K filings.
 
@@ -1095,10 +1148,11 @@ def build_live_filing_diff_packet(
         latest 10-K) containing that section.
     """
     normalized_ticker = ticker.strip().upper()
-    if latest_obj is None:
-        return {"filing_diff_text": "", "compared_filings": [], "current_filing_label": ""}
-
-    current_sections = _extract_filing_diff_sections(latest_obj, form=latest_form)
+    if current_sections is None:
+        if latest_obj is None:
+            return {"filing_diff_text": "", "compared_filings": [], "current_filing_label": ""}
+        current_sections = _extract_filing_diff_sections(latest_obj, form=latest_form)
+    latest_obj = None
     if not current_sections:
         return {"filing_diff_text": "", "compared_filings": [], "current_filing_label": ""}
 
@@ -1145,12 +1199,15 @@ def build_live_filing_diff_packet(
         if key in parsed_cache:
             return parsed_cache[key]
         label = _format_short_filing_label(filing, form_override=form_str)
+        obj: Any = None
         try:
             obj = filing.obj()
         except Exception as exc:  # noqa: BLE001
             logger.debug("Failed parsing prior %s for diffing: %s", form_str, exc)
             obj = None
         secs = _extract_filing_diff_sections(obj, form=form_str) if obj is not None else {}
+        del obj
+        _clear_edgar_runtime_caches(edgar_mod, filing)
         parsed_cache[key] = (label, secs)
         return label, secs
 
@@ -1431,6 +1488,7 @@ def load_live_edgar_packet(
     period_basis_label, cf_basis_code = _detect_period_basis(
         periodic_obj, income_md, cash_flow_stmt_md, form=periodic_form
     )
+    fiscal_quarter = _derive_fiscal_quarter(periodic_obj, period_of_report, is_tenk=is_tenk)
 
     footnotes_dict = extract_targeted_footnotes(
         periodic_obj,
@@ -1449,16 +1507,35 @@ def load_live_edgar_packet(
         if is_tenk
         else "## Part I, Item 2 — Management's Discussion & Analysis (MD&A)"
     )
+    current_sections = _extract_filing_diff_sections(periodic_obj, form=periodic_form)
     concurrent_8k_block, eightk_record, _ = _fetch_concurrent_8k_202(
         company, periodic_filing, periodic_form=periodic_form, recent_8ks=recent_8ks
     )
+
+    # Release parsed current filing trees before loading prior filings so at most
+    # one parsed periodic XBRL/HTML object is resident in memory at a time.
+    del (
+        financials,
+        income_stmt,
+        balance_stmt,
+        cash_flow_stmt,
+        footnotes_dict,
+        periodic_obj,
+        recent_8ks,
+    )
+    _clear_edgar_runtime_caches(edgar, periodic_filing)
+
     diff_packet = build_live_filing_diff_packet(
         company,
         normalized_ticker,
         periodic_filing,
         periodic_form,
-        periodic_obj,
+        None,
+        current_sections=current_sections,
+        edgar_mod=edgar,
     )
+    del current_sections, company
+    _clear_edgar_runtime_caches(edgar, periodic_filing)
 
     periodic_record = _build_filing_audit_record(
         periodic_filing,
@@ -1502,9 +1579,203 @@ def load_live_edgar_packet(
         "ticker": normalized_ticker,
         "period_of_report": period_of_report,
         "filing_date": filing_date,
-        "fiscal_quarter": _derive_fiscal_quarter(
-            periodic_obj, period_of_report, is_tenk=is_tenk
-        ),
+        "fiscal_quarter": fiscal_quarter,
         "period_basis": period_basis_label,
         "cash_flow_period_basis": cf_basis_code,
     }
+
+
+def _serialize_packet_payload(packet: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert ``load_live_edgar_packet`` output into JSON-safe primitives."""
+    serialized: dict[str, Any] = dict(packet)
+    for key in ("source_filings", "compared_source_filings"):
+        records = packet.get(key) or []
+        serialized[key] = [
+            rec.model_dump(mode="json") if isinstance(rec, FilingAuditRecord) else rec
+            for rec in records
+        ]
+    return serialized
+
+
+def _deserialize_packet_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Restore ``FilingAuditRecord`` instances in a deserialized EDGAR packet."""
+    packet: dict[str, Any] = dict(payload)
+    for key in ("source_filings", "compared_source_filings"):
+        records = payload.get(key) or []
+        packet[key] = [FilingAuditRecord.model_validate(rec) for rec in records]
+    return packet
+
+
+def load_live_edgar_packet_subprocess(
+    ticker: str,
+    *,
+    footnote_topics: Sequence[str] | None = None,
+    extra_footnote_keywords: Mapping[str, Sequence[str]] | None = None,
+    cancel_event: threading.Event | None = None,
+    on_log_line: Callable[[str], None] | None = None,
+    timeout_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Run ``load_live_edgar_packet`` in a short-lived worker subprocess.
+
+    Ensures all ``edgartools``, PyArrow/Pandas, and lxml C-heap pages are
+    returned immediately to the OS when the worker exits.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise ResearchCancelledError("Research run aborted by user.")
+
+    request_payload = json.dumps(
+        {
+            "ticker": ticker,
+            "footnote_topics": list(footnote_topics) if footnote_topics is not None else None,
+            "extra_footnote_keywords": (
+                {str(k): list(v) for k, v in extra_footnote_keywords.items()}
+                if extra_footnote_keywords is not None
+                else None
+            ),
+        }
+    )
+
+    with tempfile.TemporaryDirectory(prefix="edgar_worker_") as tmp_dir:
+        output_path = Path(tmp_dir) / "packet.json"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "research_agent.edgar_loader",
+                "--output",
+                str(output_path),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(request_payload)
+        proc.stdin.close()
+
+        log_queue: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            try:
+                for raw_line in proc.stdout:
+                    cleaned = raw_line.rstrip("\r\n")
+                    if cleaned:
+                        log_queue.put(cleaned)
+            finally:
+                log_queue.put(None)
+
+        reader_thread = threading.Thread(target=_reader, daemon=True)
+        reader_thread.start()
+
+        deadline = time.monotonic() + timeout_seconds
+        reader_done = False
+
+        def _drain_logs() -> None:
+            nonlocal reader_done
+            while True:
+                try:
+                    line = log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if line is None:
+                    reader_done = True
+                    break
+                if on_log_line is not None:
+                    on_log_line(line)
+
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                raise ResearchCancelledError("Research run aborted by user.")
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=2.0)
+                raise TimeoutError(
+                    f"SEC EDGAR worker timed out after {timeout_seconds:.0f}s for '{ticker}'."
+                )
+            _drain_logs()
+            time.sleep(0.1)
+
+        reader_thread.join(timeout=2.0)
+        _drain_logs()
+
+        if not reader_done:
+            _drain_logs()
+
+        if not output_path.is_file():
+            raise RuntimeError(
+                f"SEC EDGAR worker exited with status {proc.returncode} without producing output."
+            )
+
+        envelope = json.loads(output_path.read_text(encoding="utf-8"))
+
+    status = envelope.get("status")
+    if status == "pending_periodic_filing":
+        raise PendingPeriodicFilingError(str(envelope.get("message") or ""))
+    if status == "error":
+        err_type = envelope.get("error_type")
+        err_msg = str(envelope.get("error") or "Unknown SEC EDGAR worker error")
+        if err_type == "FileNotFoundError":
+            raise FileNotFoundError(err_msg)
+        if err_type == "ValueError":
+            raise ValueError(err_msg)
+        raise RuntimeError(err_msg)
+    if status != "ok" or not isinstance(envelope.get("packet"), dict):
+        raise RuntimeError(f"Unexpected SEC EDGAR worker response: {envelope}")
+
+    return _deserialize_packet_payload(envelope["packet"])
+
+
+def _run_subprocess_cli() -> int:
+    """CLI entrypoint used by ``load_live_edgar_packet_subprocess``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Isolated SEC EDGAR ingestion worker")
+    parser.add_argument("--output", required=True, help="Path to write JSON packet envelope")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s | %(name)s | %(message)s",
+        stream=sys.stderr,
+    )
+    output_path = Path(args.output)
+    request = json.loads(sys.stdin.read() or "{}")
+
+    try:
+        packet = load_live_edgar_packet(
+            str(request.get("ticker") or ""),
+            footnote_topics=request.get("footnote_topics"),
+            extra_footnote_keywords=request.get("extra_footnote_keywords"),
+        )
+        envelope: dict[str, Any] = {
+            "status": "ok",
+            "packet": _serialize_packet_payload(packet),
+        }
+    except PendingPeriodicFilingError as exc:
+        envelope = {
+            "status": "pending_periodic_filing",
+            "message": str(exc),
+        }
+    except Exception as exc:  # noqa: BLE001
+        envelope = {
+            "status": "error",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+    output_path.write_text(json.dumps(envelope), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_subprocess_cli())

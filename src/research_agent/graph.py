@@ -185,6 +185,8 @@ def _load_financial_context(
         return documents_text, [], audit_entries, meta_note
 
     packet = state.get("preloaded_edgar_packet")
+    if isinstance(packet, Mapping) and packet.get("__edgar_error__"):
+        raise RuntimeError(str(packet["__edgar_error__"]))
     if packet is None:
         packet = load_live_edgar_packet(
             ticker,
@@ -1147,6 +1149,7 @@ def run_research(
     on_progress: Callable[[int, str], None] | None = None,
     show_progress: bool = False,
     cancel_event: threading.Event | None = None,
+    preloaded_edgar_packet: Mapping[str, Any] | None = None,
     llm: Any | None = None,
 ) -> ResearchState:
     """Execute the multi-agent research pipeline for ``ticker`` and return final state.
@@ -1183,8 +1186,10 @@ def run_research(
         else None
     )
 
-    preloaded_packet: dict[str, Any] | None = None
-    if not has_local_fixture(normalized_ticker):
+    preloaded_packet: dict[str, Any] | None = (
+        dict(preloaded_edgar_packet) if preloaded_edgar_packet is not None else None
+    )
+    if preloaded_packet is None and not has_local_fixture(normalized_ticker):
         _check_cancelled(cancel_event)
         try:
             preloaded_packet = load_live_edgar_packet(

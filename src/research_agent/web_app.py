@@ -21,10 +21,13 @@ from nicegui import Client, run, ui
 from nicegui.events import UploadEventArguments
 from pydantic import BaseModel
 
-from research_agent.graph import run_research
-from research_agent.llm_client import DEFAULT_MODEL_NAME, ResearchCancelledError
-from research_agent.schemas import InvestmentMemo, NormalizedFinancials, ResearchState
-from research_agent.tools import has_local_fixture
+from research_agent.schemas import (
+    DEFAULT_MODEL_NAME,
+    InvestmentMemo,
+    NormalizedFinancials,
+    ResearchCancelledError,
+    ResearchState,
+)
 
 load_dotenv(".env", override=False)
 
@@ -275,13 +278,101 @@ def capture_console_output(on_line: Callable[[str], None]) -> Iterator[None]:
             target_logger.setLevel(prev_level)
 
 
+def _has_local_fixture_fast(ticker: str) -> bool:
+    """Check built-in fixture directories without importing heavy document/tool deps."""
+    normalized = ticker.strip().upper()
+    if not normalized:
+        return False
+    if normalized in FIXTURE_TICKERS:
+        return True
+    fixtures_dir = Path(__file__).resolve().parents[2] / "fixtures"
+    return any(
+        (fixtures_dir / candidate).is_dir()
+        for candidate in (normalized.lower(), f"{normalized.lower()}_corp")
+    )
+
+
 def _run_research_with_console(
     on_line: Callable[[str], None],
     ticker: str,
     **kwargs: Any,
 ) -> ResearchState:
-    """Execute ``run_research`` while forwarding console output to ``on_line``."""
+    """Execute ``run_research`` while forwarding console output to ``on_line``.
+
+    For live SEC EDGAR tickers, preloads the EDGAR packet in a short-lived worker
+    subprocess *before* lazily importing ``research_agent.graph`` (LangGraph /
+    LangChain), keeping parent + worker memory comfortably under 512 MB and
+    returning all ``edgartools`` C-heap pages to the OS before LLM execution.
+    """
     with capture_console_output(on_line):
+        cancel_event = kwargs.get("cancel_event")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ResearchCancelledError("Research run aborted by user.")
+
+        normalized_ticker = ticker.strip().upper()
+        progress_cb = kwargs.get("on_progress")
+
+        if (
+            "preloaded_edgar_packet" not in kwargs
+            and kwargs.get("llm") is None
+            and not _has_local_fixture_fast(normalized_ticker)
+        ):
+            from research_agent.edgar_loader import (
+                PendingPeriodicFilingError,
+                load_live_edgar_packet_subprocess,
+            )
+
+            if progress_cb is not None:
+                progress_cb(
+                    5,
+                    f"Starting SEC EDGAR worker subprocess for {normalized_ticker}...",
+                )
+            try:
+                kwargs["preloaded_edgar_packet"] = load_live_edgar_packet_subprocess(
+                    normalized_ticker,
+                    footnote_topics=kwargs.get("footnote_topics"),
+                    extra_footnote_keywords=kwargs.get("extra_footnote_keywords"),
+                    cancel_event=cancel_event,
+                    on_log_line=on_line,
+                )
+            except PendingPeriodicFilingError as exc:
+                warning_msg = str(exc)
+                if progress_cb is not None:
+                    progress_cb(
+                        100,
+                        f"Halted run for {normalized_ticker}: waiting for 10-Q/10-K filing",
+                    )
+                return {
+                    "ticker": normalized_ticker,
+                    "thesis_text": (kwargs.get("thesis_text") or "").strip(),
+                    "transcript_text": "",
+                    "filing_diff_text": "",
+                    "footnote_topics": (
+                        list(kwargs["footnote_topics"])
+                        if kwargs.get("footnote_topics") is not None
+                        else None
+                    ),
+                    "extra_footnote_keywords": None,
+                    "financial_overrides": kwargs.get("financial_overrides"),
+                    "financials": None,
+                    "transcript_analysis": None,
+                    "filing_diff_analysis": None,
+                    "final_memo": None,
+                    "source_filings": [],
+                    "compared_filings": [],
+                    "transcript_metadata": None,
+                    "preloaded_edgar_packet": None,
+                    "halted_reason": warning_msg,
+                    "audit_trail": [f"[WARNING] {warning_msg}"],
+                    "errors": [],
+                }
+            except ResearchCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                kwargs["preloaded_edgar_packet"] = {"__edgar_error__": str(exc)}
+
+        from research_agent.graph import run_research
+
         return run_research(ticker, **kwargs)
 
 
@@ -324,7 +415,7 @@ def format_filings_evaluated_label(memo: InvestmentMemo) -> str:
             ]
             entries.append(f"{rec.form} ({' | '.join(details)})")
         return "Filings Evaluated — Source: sec_edgar | " + "; ".join(entries)
-    if has_local_fixture(memo.ticker):
+    if _has_local_fixture_fast(memo.ticker):
         return f"Filings Evaluated — Source: local_fixture ({memo.ticker})"
     return "Filings Evaluated — None recorded"
 
@@ -1054,7 +1145,7 @@ def main() -> None:
     ui.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
-        title="Institutional Investment Research Agent",
+        title="Quarterly Investment Research Memo Generation Agent",
         reload=reload_enabled,
         uvicorn_reload_dirs=str(Path(__file__).resolve().parent),
         uvicorn_reload_includes="*.py",

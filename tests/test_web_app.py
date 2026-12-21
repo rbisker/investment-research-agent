@@ -198,7 +198,7 @@ def test_render_yaml_matches_free_tier_blueprint() -> None:
     assert service["plan"] == "free"
     assert service["runtime"] == "python"
     assert "uv sync --frozen --no-dev" in service["buildCommand"]
-    assert service["startCommand"] == "uv run python -m research_agent.web_app"
+    assert service["startCommand"] == ".venv/bin/python -m research_agent.web_app"
     assert service["healthCheckPath"] == "/"
 
     env_map = {entry["key"]: entry for entry in service["envVars"]}
@@ -506,4 +506,48 @@ def test_abort_active_run_stops_pipeline_mid_execution() -> None:
 
     controller.finish()
     assert controller.active is False
+
+
+def test_web_app_defers_heavy_graph_and_edgar_imports() -> None:
+    """Importing web_app must not eagerly pull langgraph, langchain, or edgar into RAM."""
+    import subprocess
+
+    script = (
+        "import sys; import research_agent.web_app; "
+        "loaded = [m for m in ('research_agent.graph', 'langgraph', 'langchain_openai', 'edgar') if m in sys.modules]; "
+        "assert not loaded, f'Eager heavy imports found: {loaded}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_run_research_with_console_uses_edgar_subprocess_for_live_tickers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from research_agent import edgar_loader
+
+    called: dict[str, Any] = {}
+
+    def _fake_subprocess(ticker: str, **_kwargs: Any) -> dict[str, Any]:
+        called["subproc_ticker"] = ticker
+        raise edgar_loader.PendingPeriodicFilingError("8-K precedes 10-Q")
+
+    monkeypatch.setattr(edgar_loader, "load_live_edgar_packet_subprocess", _fake_subprocess)
+
+    lines: list[str] = []
+    progress: list[tuple[int, str]] = []
+    state = _run_research_with_console(
+        lines.append,
+        "ORCL",
+        on_progress=lambda pct, msg: progress.append((pct, msg)),
+    )
+    assert called["subproc_ticker"] == "ORCL"
+    assert state["halted_reason"] == "8-K precedes 10-Q"
+    assert state["audit_trail"] == ["[WARNING] 8-K precedes 10-Q"]
+    assert progress[-1][0] == 100
 
