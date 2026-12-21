@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from research_agent.graph import ResearchCancelledError
 from research_agent.schemas import (
     FilingAuditRecord,
+    FilingDiffAnalysis,
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
@@ -314,6 +315,14 @@ def test_console_captures_token_bumps_retries_and_node_errors() -> None:
         adjustments=[],
         accounting_red_flags=[],
     )
+    sample_diff = FilingDiffAnalysis(
+        ticker="ACME",
+        current_filing="10-Q (Period 2026-09-30)",
+        compared_filings=["10-Q (Period 2026-06-30)"],
+        overall_diff_risk="MODERATE",
+        signals=[],
+        summary="Test diff summary.",
+    )
     sample_memo = InvestmentMemo(
         ticker="ACME",
         executive_summary="Summary despite transcript error.",
@@ -345,6 +354,8 @@ def test_console_captures_token_bumps_retries_and_node_errors() -> None:
                         return sample_fin
                     if schema is TranscriptAnalysis:
                         raise ValueError("Simulated transcript failure")
+                    if schema is FilingDiffAnalysis:
+                        return sample_diff
                     if schema is InvestmentMemo:
                         if method != "function_calling":
                             raise RuntimeError("json_schema strict additionalProperties rejected")
@@ -431,6 +442,20 @@ def test_abort_active_run_stops_pipeline_mid_execution() -> None:
         adjustments=[],
         accounting_red_flags=[],
     )
+    sample_ta = TranscriptAnalysis(
+        ticker="ACME",
+        overall_tone_shift="STABLE",
+        signals=[],
+        unanswered_analyst_questions=[],
+    )
+    sample_diff = FilingDiffAnalysis(
+        ticker="ACME",
+        current_filing="10-Q (Period 2026-09-30)",
+        compared_filings=[],
+        overall_diff_risk="NONE",
+        signals=[],
+        summary="Test diff summary.",
+    )
 
     class _AbortingOnFinancialLLM:
         def with_structured_output(
@@ -443,6 +468,10 @@ def test_abort_active_run_stops_pipeline_mid_execution() -> None:
                         # Simulate user clicking the red Abort button during the run.
                         assert controller.request_abort() is True
                         return sample_fin
+                    if schema is TranscriptAnalysis:
+                        return sample_ta
+                    if schema is FilingDiffAnalysis:
+                        return sample_diff
                     raise AssertionError(
                         f"Downstream schema {schema.__name__} should not run after abort"
                     )

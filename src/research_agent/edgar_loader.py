@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
@@ -76,6 +77,28 @@ FOOTNOTE_TOPIC_REGISTRY: dict[str, FootnoteSpec] = {
             "deferred revenue",
             "accounts receivable",
             "unbilled",
+            "revenue recognition",
+            "asc 606",
+        ),
+    ),
+    "accounting_policies": FootnoteSpec(
+        label="Significant Accounting Policies",
+        keywords=(
+            "significant accounting policies",
+            "summary of significant accounting policies",
+            "basis of presentation",
+            "critical accounting",
+            "use of estimates",
+        ),
+    ),
+    "contingencies": FootnoteSpec(
+        label="Commitments, Contingencies & Legal",
+        keywords=(
+            "commitments and contingencies",
+            "contingencies",
+            "legal proceedings",
+            "litigation",
+            "loss contingency",
         ),
     ),
     "debt": FootnoteSpec(
@@ -105,6 +128,15 @@ FOOTNOTE_TOPIC_REGISTRY: dict[str, FootnoteSpec] = {
         keywords=("business combination", "acquisition", "purchase price"),
     ),
 }
+
+DEFAULT_DIFF_FOOTNOTE_TOPICS: tuple[str, ...] = (
+    "accounting_policies",
+    "revenue_working_capital",
+    "contingencies",
+    "sbc",
+    "restructuring",
+    "intangibles_software",
+)
 
 _MDA_PRIORITY_KEYWORDS: tuple[str, ...] = (
     "liquidity",
@@ -666,16 +698,31 @@ def _format_provenance_block(records: Sequence[FilingAuditRecord]) -> str:
     return "\n".join(lines)
 
 
+def _get_filings_head(company: Any, form_name: str, limit: int = 10) -> list[Any]:
+    """Safely fetch up to ``limit`` recent filings of ``form_name`` from an ``edgar.Company``."""
+    try:
+        filings = company.get_filings(form=form_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("get_filings(form=%s) failed: %s", form_name, exc)
+        return []
+    if not filings:
+        return []
+    try:
+        return list(filings.head(limit))
+    except AttributeError:
+        try:
+            return list(filings)[:limit]
+        except TypeError:
+            latest = filings.latest() if hasattr(filings, "latest") else None
+            return [latest] if latest is not None else []
+
+
 def _select_latest_periodic_filing(company: Any) -> tuple[Any, str]:
     """Select the most recent ``10-Q`` or ``10-K`` filing (using ``10-K`` for fiscal Q4)."""
     candidates: list[tuple[date, date, Any, str]] = []
     for form_name in ("10-Q", "10-K"):
-        try:
-            filings = company.get_filings(form=form_name)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("get_filings(form=%s) failed: %s", form_name, exc)
-            continue
-        latest = filings.latest() if filings is not None else None
+        head_list = _get_filings_head(company, form_name, limit=1)
+        latest = head_list[0] if head_list else None
         if latest is None:
             continue
         period_dt = _parse_date(getattr(latest, "period_of_report", None))
@@ -832,6 +879,430 @@ def _fetch_concurrent_8k_202(
     )
 
 
+_NO_MATERIAL_RISK_CHANGE_RE = re.compile(
+    r"no\s+material\s+changes?\s+(?:from|to|in)\s+(?:the\s+)?risk\s+factors",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(\"'\[])")
+
+
+def _is_no_material_changes_risk_boilerplate(text: str) -> bool:
+    """Return True if 10-Q Item 1A merely states there were no material risk-factor changes."""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return True
+    return len(cleaned) < 500 and bool(_NO_MATERIAL_RISK_CHANGE_RE.search(cleaned))
+
+
+def _normalize_section_paragraphs(text: str) -> list[str]:
+    """Normalize SEC section text into clean paragraphs, collapsing soft line-wraps."""
+    if not text or not text.strip():
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_blocks = re.split(r"\n\s*\n", normalized)
+    paragraphs: list[str] = []
+    for block in raw_blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        # Drop pure page-number or Table-of-Contents noise lines.
+        filtered = [
+            line
+            for line in lines
+            if not re.fullmatch(r"(?:\d+|table\s+of\s+contents|page\s+\d+)", line, re.IGNORECASE)
+        ]
+        if not filtered:
+            continue
+        is_structured = any(
+            line.startswith(("|", "- ", "* ", "• ", "#")) or re.match(r"^\d+[.)]\s", line)
+            for line in filtered
+        )
+        if is_structured:
+            for line in filtered:
+                paragraphs.append(re.sub(r"[ \t]+", " ", line))
+        else:
+            joined = " ".join(filtered)
+            paragraphs.append(re.sub(r"[ \t]+", " ", joined))
+    return paragraphs
+
+
+def _diff_paragraphs(
+    prior_text: str,
+    current_text: str,
+    *,
+    section_label: str,
+    prior_label: str,
+    current_label: str,
+    added_only: bool = False,
+    max_chars: int = 8000,
+) -> str:
+    """Compute a minimal paragraph/sentence redline between ``prior_text`` and ``current_text``.
+
+    Uses Python's stdlib ``difflib`` (zero LLM calls). When ``added_only=True`` (used
+    for 10-Q Part II Item 1A Risk Factors), only newly added or modified risk-factor
+    paragraphs in the current filing are emitted so omitted 10-K risks are ignored.
+    """
+    prior_paras = _normalize_section_paragraphs(prior_text)
+    curr_paras = _normalize_section_paragraphs(current_text)
+    if prior_paras == curr_paras:
+        return ""
+
+    hunks: list[str] = []
+    matcher = difflib.SequenceMatcher(None, prior_paras, curr_paras)
+
+    if added_only:
+        for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+            if tag in {"insert", "replace"}:
+                for para in curr_paras[j1:j2]:
+                    hunks.append(f"[ADDED] + {para}")
+        if not hunks:
+            return ""
+        header = f"### Section: {section_label} (New Items Only | {current_label} vs. {prior_label})"
+        body = "\n\n".join(hunks)
+        if len(body) > max_chars:
+            body = body[:max_chars].rsplit("\n", 1)[0].strip() + "\n[Diff Truncated]"
+        return f"{header}\n{body}"
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "insert":
+            for para in curr_paras[j1:j2]:
+                hunks.append(f"[ADDED] + {para}")
+        elif tag == "delete":
+            for para in prior_paras[i1:i2]:
+                hunks.append(f"[REMOVED] - {para}")
+        elif tag == "replace":
+            prior_block = prior_paras[i1:i2]
+            curr_block = curr_paras[j1:j2]
+            # Refine multi-sentence edits down to changed sentences to minimize tokens.
+            if len(prior_block) == 1 and len(curr_block) == 1:
+                p_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(prior_block[0]) if s.strip()]
+                c_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(curr_block[0]) if s.strip()]
+                if len(p_sents) > 1 or len(c_sents) > 1:
+                    sent_diff = [
+                        line
+                        for line in difflib.unified_diff(
+                            p_sents,
+                            c_sents,
+                            fromfile=prior_label,
+                            tofile=current_label,
+                            n=1,
+                            lineterm="",
+                        )
+                        if not line.startswith(("---", "+++"))
+                    ]
+                    if sent_diff:
+                        hunks.append("[MODIFIED]\n" + "\n".join(sent_diff))
+                        continue
+            for para in prior_block:
+                hunks.append(f"[MODIFIED -] - {para}")
+            for para in curr_block:
+                hunks.append(f"[MODIFIED +] + {para}")
+
+    if not hunks:
+        return ""
+    header = f"### Section: {section_label} ({current_label} vs. {prior_label})"
+    body = "\n\n".join(hunks)
+    if len(body) > max_chars:
+        body = body[:max_chars].rsplit("\n", 1)[0].strip() + "\n[Diff Truncated]"
+    return f"{header}\n{body}"
+
+
+def _extract_filing_diff_sections(periodic_obj: Any, *, form: str) -> dict[str, tuple[str, str]]:
+    """Extract normalized raw section texts used for deterministic redline comparisons.
+
+    Returns a mapping ``section_key -> (human_section_label, raw_text)``.
+    """
+    is_tenk = form.strip().upper().startswith("10-K")
+    sections: dict[str, tuple[str, str]] = {}
+
+    if is_tenk:
+        risk_text = _extract_item_text(periodic_obj, "Part I", "Item 1A")
+        if risk_text:
+            sections["risk_factors"] = ("Part I, Item 1A — Risk Factors", risk_text)
+        mda_raw = _extract_item_text(periodic_obj, "Part II", "Item 7") or _extract_item_text(
+            periodic_obj, "Part I", "Item 2"
+        )
+        if mda_raw:
+            sections["mda"] = ("Part II, Item 7 — MD&A & Critical Accounting Estimates", mda_raw)
+    else:
+        risk_text = _extract_item_text(periodic_obj, "Part II", "Item 1A") or _extract_item_text(
+            periodic_obj, "Part I", "Item 1A"
+        )
+        if risk_text and not _is_no_material_changes_risk_boilerplate(risk_text):
+            sections["risk_factors"] = ("Part II, Item 1A — Risk Factors (New/Updated)", risk_text)
+        mda_raw = _extract_item_text(periodic_obj, "Part I", "Item 2")
+        if mda_raw:
+            sections["mda"] = ("Part I, Item 2 — MD&A", mda_raw)
+
+    notes_dict = extract_targeted_footnotes(periodic_obj, topics=DEFAULT_DIFF_FOOTNOTE_TOPICS)
+    for topic_key, formatted_note in notes_dict.items():
+        # Strip synthetic topic header prefix so footnote renumbering does not cause fake diffs.
+        lines = formatted_note.splitlines()
+        title_line = lines[0] if lines else topic_key
+        clean_title = re.sub(r"^###\s*Footnote\s*\[[^\]]+\]:\s*", "", title_line).strip()
+        body_text = "\n".join(lines[1:]).strip() if len(lines) > 1 else formatted_note
+        spec = FOOTNOTE_TOPIC_REGISTRY.get(topic_key)
+        label_prefix = spec.label if spec is not None else topic_key.replace("_", " ").title()
+        sections[f"footnote:{topic_key}"] = (f"Footnote ({label_prefix}) — {clean_title}", body_text)
+
+    return sections
+
+
+def _filing_identity_key(filing: Any) -> tuple[str, str, str]:
+    """Return a deduplication key ``(accession, form, filing_date)`` for a filing."""
+    acc = str(
+        getattr(filing, "accession_no", None) or getattr(filing, "accession_number", None) or ""
+    ).strip()
+    form = str(getattr(filing, "form", None) or "").strip().upper()
+    fdate = _format_iso_date(getattr(filing, "filing_date", None)) or ""
+    return acc, form, fdate
+
+
+def _filing_sort_key(filing: Any) -> tuple[date, date]:
+    """Sort periodic filings newest-first by period_of_report then filing_date."""
+    period_dt = _parse_date(getattr(filing, "period_of_report", None))
+    filing_dt = _parse_date(getattr(filing, "filing_date", None))
+    return (period_dt or filing_dt or date.min, filing_dt or period_dt or date.min)
+
+
+def _format_short_filing_label(filing: Any, form_override: str | None = None) -> str:
+    """Return a compact label like ``10-Q (Period 2026-06-30, Filed 2026-08-01)``."""
+    form = str(form_override or getattr(filing, "form", None) or "").strip() or "Filing"
+    period = _format_iso_date(getattr(filing, "period_of_report", None)) or "Unknown"
+    fdate = _format_iso_date(getattr(filing, "filing_date", None)) or "Unknown"
+    return f"{form} (Period {period}, Filed {fdate})"
+
+
+def build_live_filing_diff_packet(
+    company: Any,
+    ticker: str,
+    latest_filing: Any,
+    latest_form: str,
+    latest_obj: Any,
+    *,
+    max_total_chars: int = 30000,
+) -> dict[str, Any]:
+    """Build deterministic stdlib ``difflib`` redlines against prior 10-Q / 10-K filings.
+
+    Filing selection rules:
+      - When the latest filing is a **10-K**: Risk Factors (Item 1A) compare against the
+        prior-year **10-K** (since 10-Qs omit unchanged Risk Factors). MD&A and footnotes
+        compare against whichever prior periodic filing (**latest 10-Q** or **prior 10-K**)
+        has the most recent version of that section.
+      - When the latest filing is a **10-Q**: Item 1A includes **only newly added** risk
+        factors (ignoring boilerplate *"no material changes"* notices and omitted 10-K risks).
+        MD&A and footnotes compare against the most recent prior filing (prior 10-Q or
+        latest 10-K) containing that section.
+    """
+    normalized_ticker = ticker.strip().upper()
+    if latest_obj is None:
+        return {"filing_diff_text": "", "compared_filings": [], "current_filing_label": ""}
+
+    current_sections = _extract_filing_diff_sections(latest_obj, form=latest_form)
+    if not current_sections:
+        return {"filing_diff_text": "", "compared_filings": [], "current_filing_label": ""}
+
+    current_label = _format_short_filing_label(latest_filing, form_override=latest_form)
+    current_key = _filing_identity_key(latest_filing)
+    is_tenk = latest_form.strip().upper().startswith("10-K")
+
+    tenqs = [
+        f
+        for f in _get_filings_head(company, "10-Q", limit=4)
+        if f is not latest_filing and _filing_identity_key(f) != current_key
+    ]
+    tenks = [
+        f
+        for f in _get_filings_head(company, "10-K", limit=4)
+        if f is not latest_filing and _filing_identity_key(f) != current_key
+    ]
+    tenqs.sort(key=_filing_sort_key, reverse=True)
+    tenks.sort(key=_filing_sort_key, reverse=True)
+
+    prior_10q = tenqs[0] if tenqs else None
+    prior_10k = tenks[0] if tenks else None
+
+    candidate_priors: list[tuple[Any, str]] = []
+    if prior_10q is not None:
+        candidate_priors.append((prior_10q, str(getattr(prior_10q, "form", None) or "10-Q")))
+    if prior_10k is not None:
+        candidate_priors.append((prior_10k, str(getattr(prior_10k, "form", None) or "10-K")))
+    candidate_priors.sort(key=lambda item: _filing_sort_key(item[0]), reverse=True)
+
+    if not candidate_priors:
+        return {
+            "filing_diff_text": "",
+            "compared_filings": [],
+            "compared_source_filings": [],
+            "current_filing_label": current_label,
+        }
+
+    # Lazily parse only needed prior filings once.
+    parsed_cache: dict[tuple[str, str, str], tuple[str, dict[str, tuple[str, str]]]] = {}
+
+    def _get_prior_sections(filing: Any, form_str: str) -> tuple[str, dict[str, tuple[str, str]]]:
+        key = _filing_identity_key(filing)
+        if key in parsed_cache:
+            return parsed_cache[key]
+        label = _format_short_filing_label(filing, form_override=form_str)
+        try:
+            obj = filing.obj()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed parsing prior %s for diffing: %s", form_str, exc)
+            obj = None
+        secs = _extract_filing_diff_sections(obj, form=form_str) if obj is not None else {}
+        parsed_cache[key] = (label, secs)
+        return label, secs
+
+    diff_blocks: list[str] = []
+    compared_labels: list[str] = []
+    compared_records: list[FilingAuditRecord] = []
+    compared_keys: set[tuple[str, str, str]] = set()
+
+    def _record_compared(filing: Any, form_str: str, label: str) -> None:
+        if label not in compared_labels:
+            compared_labels.append(label)
+        key = _filing_identity_key(filing)
+        if key not in compared_keys:
+            compared_keys.add(key)
+            compared_records.append(
+                _build_filing_audit_record(
+                    filing,
+                    description="Prior periodic filing compared for redline diffs",
+                    form_override=form_str,
+                )
+            )
+
+    # 1. Item 1A Risk Factors
+    if "risk_factors" in current_sections:
+        curr_sec_label, curr_risk_text = current_sections["risk_factors"]
+        if is_tenk:
+            # 10-K Risk Factors compare strictly against prior year's 10-K.
+            if prior_10k is not None:
+                p_form = str(getattr(prior_10k, "form", None) or "10-K")
+                p_label, p_secs = _get_prior_sections(prior_10k, p_form)
+                if "risk_factors" in p_secs:
+                    _record_compared(prior_10k, p_form, p_label)
+                    rf_diff = _diff_paragraphs(
+                        p_secs["risk_factors"][1],
+                        curr_risk_text,
+                        section_label=curr_sec_label,
+                        prior_label=p_label,
+                        current_label=current_label,
+                        added_only=False,
+                    )
+                    if rf_diff:
+                        diff_blocks.append(rf_diff)
+                elif p_secs:
+                    _record_compared(prior_10k, p_form, p_label)
+                    diff_blocks.append(
+                        f"### Section: {curr_sec_label} ([NEW SECTION] | {current_label} vs. {p_label})\n"
+                        f"[ADDED] + {curr_risk_text[:4000]}"
+                    )
+        else:
+            # 10-Q Risk Factors: include ONLY newly added items relative to most recent prior Item 1A.
+            prior_rf_text = ""
+            prior_rf_label = ""
+            for p_filing, p_form in candidate_priors:
+                p_label, p_secs = _get_prior_sections(p_filing, p_form)
+                if "risk_factors" in p_secs:
+                    prior_rf_text = p_secs["risk_factors"][1]
+                    prior_rf_label = p_label
+                    _record_compared(p_filing, p_form, p_label)
+                    break
+            if prior_rf_text:
+                rf_diff = _diff_paragraphs(
+                    prior_rf_text,
+                    curr_risk_text,
+                    section_label=curr_sec_label,
+                    prior_label=prior_rf_label,
+                    current_label=current_label,
+                    added_only=True,
+                )
+                if rf_diff:
+                    diff_blocks.append(rf_diff)
+            else:
+                diff_blocks.append(
+                    f"### Section: {curr_sec_label} (New 10-Q Risk Disclosures | {current_label})\n"
+                    f"[ADDED] + {curr_risk_text[:5000]}"
+                )
+
+    # 2. MD&A and Footnotes (compare against most recent prior filing containing that section)
+    for sec_key, (curr_sec_label, curr_sec_text) in current_sections.items():
+        if sec_key == "risk_factors":
+            continue
+        matched_prior = False
+        parsed_priors: list[tuple[Any, str, str]] = []
+        for p_filing, p_form in candidate_priors:
+            p_label, p_secs = _get_prior_sections(p_filing, p_form)
+            if p_secs:
+                parsed_priors.append((p_filing, p_form, p_label))
+            if sec_key in p_secs:
+                matched_prior = True
+                _record_compared(p_filing, p_form, p_label)
+                sec_diff = _diff_paragraphs(
+                    p_secs[sec_key][1],
+                    curr_sec_text,
+                    section_label=curr_sec_label,
+                    prior_label=p_label,
+                    current_label=current_label,
+                    added_only=False,
+                )
+                if sec_diff:
+                    diff_blocks.append(sec_diff)
+                break
+
+        if not matched_prior and parsed_priors and sec_key.startswith("footnote:"):
+            for p_filing, p_form, p_label in parsed_priors:
+                _record_compared(p_filing, p_form, p_label)
+            snippet = "\n".join(_normalize_section_paragraphs(curr_sec_text))[:5000]
+            diff_blocks.append(
+                f"### Section: {curr_sec_label} ([NEW FOOTNOTE] | {current_label})\n"
+                f"[ADDED] + {snippet}"
+            )
+
+    # 3. Check for stealth deletions of footnotes present in the prior same-form filing
+    same_form_prior = prior_10k if is_tenk else prior_10q
+    if same_form_prior is not None:
+        sf_form = str(getattr(same_form_prior, "form", None) or ("10-K" if is_tenk else "10-Q"))
+        sf_label, sf_secs = _get_prior_sections(same_form_prior, sf_form)
+        if sf_secs:
+            _record_compared(same_form_prior, sf_form, sf_label)
+        for p_key, (p_sec_label, p_sec_text) in sf_secs.items():
+            if p_key.startswith("footnote:") and p_key not in current_sections:
+                snippet = "\n".join(_normalize_section_paragraphs(p_sec_text))[:1500]
+                diff_blocks.append(
+                    f"### Section: {p_sec_label} ([REMOVED FOOTNOTE] | {current_label} vs. {sf_label})\n"
+                    f"[REMOVED] - Footnote present in {sf_label} is absent from {current_label}. "
+                    f"Prior excerpt:\n{snippet}"
+                )
+
+    if not diff_blocks:
+        return {
+            "filing_diff_text": "",
+            "compared_filings": compared_labels,
+            "compared_source_filings": compared_records,
+            "current_filing_label": current_label,
+        }
+
+    compared_header = "; ".join(compared_labels) if compared_labels else "None"
+    header = (
+        f"# {normalized_ticker} — Deterministic SEC Filing Redline Diffs\n"
+        f"**Current Filing:** {current_label}\n"
+        f"**Compared Prior Filings:** {compared_header}"
+    )
+    combined = f"{header}\n\n" + "\n\n---\n\n".join(diff_blocks)
+    if len(combined) > max_total_chars:
+        combined = combined[:max_total_chars].rsplit("\n", 1)[0].strip() + "\n\n[Diff Packet Truncated]"
+
+    return {
+        "filing_diff_text": combined,
+        "compared_filings": compared_labels,
+        "compared_source_filings": compared_records,
+        "current_filing_label": current_label,
+    }
+
+
 def load_live_edgar_packet(
     ticker: str,
     *,
@@ -892,6 +1363,9 @@ def load_live_edgar_packet(
                 f"## Same-Quarter Form 8-K (Item 2.02) — Exhibit 99.1 Earnings Release\n\n"
                 f"{concurrent_8k_block}"
             ),
+            "filing_diff_text": "",
+            "compared_filings": [],
+            "compared_source_filings": [],
             "source_filings": source_filings,
             "warnings": [],
             "ticker": normalized_ticker,
@@ -978,6 +1452,13 @@ def load_live_edgar_packet(
     concurrent_8k_block, eightk_record, _ = _fetch_concurrent_8k_202(
         company, periodic_filing, periodic_form=periodic_form, recent_8ks=recent_8ks
     )
+    diff_packet = build_live_filing_diff_packet(
+        company,
+        normalized_ticker,
+        periodic_filing,
+        periodic_form,
+        periodic_obj,
+    )
 
     periodic_record = _build_filing_audit_record(
         periodic_filing,
@@ -1013,6 +1494,9 @@ def load_live_edgar_packet(
 
     return {
         "filing_text": "\n\n---\n\n".join(sections),
+        "filing_diff_text": diff_packet["filing_diff_text"],
+        "compared_filings": diff_packet["compared_filings"],
+        "compared_source_filings": diff_packet.get("compared_source_filings", []),
         "source_filings": source_filings,
         "warnings": [],
         "ticker": normalized_ticker,

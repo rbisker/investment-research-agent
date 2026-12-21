@@ -7,6 +7,8 @@ from pydantic import ValidationError
 
 from research_agent.schemas import (
     AdjustmentLineItem,
+    FilingDiffAnalysis,
+    FilingDiffSignal,
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
@@ -27,13 +29,14 @@ from research_agent.tools import (
 )
 
 
-def test_skill_catalog_parses_all_three_skills() -> None:
+def test_skill_catalog_parses_all_skills() -> None:
     catalog = load_skill_catalog(DEFAULT_SKILLS_DIR)
 
     expected_skills = {
         "non-gaap-adjustments",
         "earnings-red-flags",
         "thesis-pressure-test",
+        "filing-redlines",
     }
     assert set(catalog.keys()) == expected_skills
 
@@ -55,6 +58,11 @@ def test_get_skill_prompt_returns_body_and_rejects_unknown() -> None:
     earnings_prompt = get_skill_prompt("earnings-red-flags")
     assert "Prepared Remarks vs. Q&A" in earnings_prompt
     assert "WITHDRAWN_METRIC" in earnings_prompt
+
+    diff_prompt = get_skill_prompt("filing-redlines")
+    assert "NEW_RISK_FACTOR" in diff_prompt
+    assert "STEALTH_KPI_REMOVAL" in diff_prompt
+    assert "BENIGN_OR_PROCEDURAL" in diff_prompt
 
     thesis_prompt = get_skill_prompt("thesis-pressure-test")
     assert "INTACT" in thesis_prompt
@@ -160,16 +168,36 @@ def test_pydantic_schemas_validate_sample_payloads() -> None:
         recommended_follow_up_questions=["Provide exact Q3 2026 NDR and cohort retention."],
     )
 
+    diff_signal = FilingDiffSignal(
+        section="Part II, Item 1A — Risk Factors",
+        change_type="NEW_RISK_FACTOR",
+        severity="MEDIUM",
+        comparison_basis="Q3 2026 10-Q vs. FY2025 10-K",
+        prior_excerpt=None,
+        current_excerpt="Take-or-pay GPU capacity commitments may compress margins.",
+        analytical_implication="Adds fixed-cost operating leverage risk.",
+    )
+    diff_analysis = FilingDiffAnalysis(
+        ticker="ACME",
+        current_filing="10-Q (Period 2026-09-30, Filed 2026-10-30)",
+        compared_filings=["10-K (Period 2025-12-31, Filed 2026-02-20)"],
+        overall_diff_risk="MODERATE",
+        signals=[diff_signal],
+        summary="New GPU capacity commitment risk added in Q3 10-Q.",
+    )
+
     state: ResearchState = {
         "ticker": "ACME",
         "thesis_text": "Bull thesis",
         "financials": financials,
         "transcript_analysis": transcript_analysis,
+        "filing_diff_analysis": diff_analysis,
         "final_memo": memo,
         "errors": [],
     }
     assert state["financials"] is not None
     assert state["transcript_analysis"] is not None
+    assert state["filing_diff_analysis"] is not None
     assert state["final_memo"] is not None
 
 
@@ -189,6 +217,16 @@ def test_pydantic_schemas_reject_invalid_literals_and_extra_fields() -> None:
             signal_type="INVALID_SIGNAL_TYPE",  # type: ignore[arg-type]
             quote="No longer disclosing quarterly subscribers.",
             speaker="CEO",
+            analytical_implication="Invalid literal check.",
+        )
+
+    with pytest.raises(ValidationError):
+        FilingDiffSignal(
+            section="Item 1A",
+            change_type="INVALID_CHANGE_TYPE",  # type: ignore[arg-type]
+            severity="MEDIUM",
+            comparison_basis="Q3 vs Q2",
+            current_excerpt="New risk.",
             analytical_implication="Invalid literal check.",
         )
 

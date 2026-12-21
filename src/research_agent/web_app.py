@@ -518,6 +518,28 @@ def _render_financials_tab(
                     ui.markdown(metrics_md)
 
 
+def _render_filings_table(records: Sequence[Any]) -> None:
+    """Render a provenance table for evaluated or prior comparison SEC filings."""
+    columns = [
+        {"name": "form", "label": "Form", "field": "form", "align": "left"},
+        {"name": "filing_date", "label": "Filing Date", "field": "filing_date", "align": "left"},
+        {"name": "period_of_report", "label": "Report Period", "field": "period_of_report", "align": "left"},
+        {"name": "accession_number", "label": "Accession Number", "field": "accession_number", "align": "left"},
+        {"name": "description", "label": "Description", "field": "description", "align": "left"},
+    ]
+    rows = [
+        {
+            "form": rec.form,
+            "filing_date": rec.filing_date,
+            "period_of_report": rec.period_of_report or "N/A",
+            "accession_number": rec.accession_number,
+            "description": rec.description or "",
+        }
+        for rec in records
+    ]
+    ui.table(columns=columns, rows=rows).classes("w-full")
+
+
 def _render_audit_tab(
     container: ui.column,
     state: ResearchState,
@@ -528,6 +550,12 @@ def _render_audit_tab(
     container.clear()
     errors = state.get("errors") or []
     source_filings = state.get("source_filings") or []
+    final_memo = state.get("final_memo")
+    compared_records = list(
+        state.get("compared_filings")
+        or (final_memo.compared_filings if final_memo is not None else [])
+        or []
+    )
     audit_trail = state.get("audit_trail") or []
     filing_warnings = extract_filing_warnings(state)
     halted_reason = state.get("halted_reason")
@@ -551,28 +579,31 @@ def _render_audit_tab(
         with ui.card().classes("w-full"):
             ui.label("SEC Source Filings Provenance").classes("text-subtitle1 font-bold")
             if source_filings:
-                columns = [
-                    {"name": "form", "label": "Form", "field": "form", "align": "left"},
-                    {"name": "filing_date", "label": "Filing Date", "field": "filing_date", "align": "left"},
-                    {"name": "period_of_report", "label": "Report Period", "field": "period_of_report", "align": "left"},
-                    {"name": "accession_number", "label": "Accession Number", "field": "accession_number", "align": "left"},
-                    {"name": "description", "label": "Description", "field": "description", "align": "left"},
-                ]
-                rows = [
-                    {
-                        "form": rec.form,
-                        "filing_date": rec.filing_date,
-                        "period_of_report": rec.period_of_report or "N/A",
-                        "accession_number": rec.accession_number,
-                        "description": rec.description or "",
-                    }
-                    for rec in source_filings
-                ]
-                ui.table(columns=columns, rows=rows).classes("w-full")
+                _render_filings_table(source_filings)
             else:
                 ui.label("Local fixture run (no live SEC EDGAR filings fetched).").classes(
                     "text-grey"
                 )
+
+        with ui.card().classes("w-full"):
+            ui.label("SEC Filing Redline Diff Analysis").classes("text-subtitle1 font-bold")
+            diff_analysis = state.get("filing_diff_analysis")
+            if diff_analysis is not None:
+                compared = ", ".join(diff_analysis.compared_filings) or "N/A"
+                ui.markdown(
+                    f"- **Current Filing:** `{diff_analysis.current_filing}`\n"
+                    f"- **Compared Filings:** `{compared}`\n"
+                    f"- **Overall Diff Risk:** `{diff_analysis.overall_diff_risk}` "
+                    f"({len(diff_analysis.signals)} signal(s))\n"
+                    f"- **Summary:** {diff_analysis.summary}"
+                )
+            else:
+                ui.label("No SEC filing redline diffs evaluated.").classes("text-grey")
+            if compared_records:
+                ui.label("Prior Filings Compared (Audit Provenance)").classes(
+                    "text-subtitle2 font-bold mt-2"
+                )
+                _render_filings_table(compared_records)
 
         with ui.card().classes("w-full"):
             ui.label("Earnings Transcript Provenance").classes("text-subtitle1 font-bold")

@@ -362,6 +362,27 @@ def fetch_investment_thesis(ticker: str) -> str:
     return _read_fixture_document(ticker, "investment_thesis.md")
 
 
+def read_optional_filing_diff(
+    ticker: str,
+    fixtures_dir: Path | None = None,
+) -> str:
+    """Read optional ``filing_diff.md`` for a local fixture ticker, returning ``''`` if absent."""
+    try:
+        return _read_fixture_document(ticker, "filing_diff.md", fixtures_dir=fixtures_dir).strip()
+    except FileNotFoundError:
+        return ""
+
+
+@tool
+def fetch_filing_diff(ticker: str) -> str:
+    """Fetch optional SEC filing redline diffs (``filing_diff.md``) if present for a fixture ticker."""
+    diff_text = read_optional_filing_diff(ticker)
+    if not diff_text:
+        normalized = ticker.strip().upper()
+        return f"[INFO] No optional SEC filing diff fixture found for '{normalized}'."
+    return diff_text
+
+
 @tool
 def verify_ebit_bridge(gaap_ebit: float, adjustments: list[float]) -> float:
     """Deterministically compute house-adjusted EBIT from GAAP EBIT and approved adjustments.

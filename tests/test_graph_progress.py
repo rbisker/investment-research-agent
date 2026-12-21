@@ -12,6 +12,8 @@ from research_agent import graph
 from research_agent.graph import NODE_PROGRESS, run_research
 from research_agent.schemas import (
     AdjustmentLineItem,
+    FilingDiffAnalysis,
+    FilingDiffSignal,
     InvestmentMemo,
     NormalizedFinancials,
     ThesisPillarVerdict,
@@ -20,7 +22,9 @@ from research_agent.schemas import (
 )
 
 
-def _widg_payloads() -> tuple[NormalizedFinancials, TranscriptAnalysis, InvestmentMemo]:
+def _widg_payloads() -> tuple[
+    NormalizedFinancials, TranscriptAnalysis, FilingDiffAnalysis, InvestmentMemo
+]:
     financials = NormalizedFinancials(
         ticker="WIDG",
         period="Q3 2026",
@@ -99,12 +103,30 @@ def _widg_payloads() -> tuple[NormalizedFinancials, TranscriptAnalysis, Investme
         key_financial_takeaways=["House FCF is $13.5M (4.5% margin)."],
         recommended_follow_up_questions=["Timeline for H1 2027 GPU utilization normalization."],
     )
-    return financials, transcript, memo
+    filing_diff = FilingDiffAnalysis(
+        ticker="WIDG",
+        current_filing="10-Q (Period 2026-09-30, Filed 2026-10-29)",
+        compared_filings=["10-Q (Period 2026-06-30, Filed 2026-07-30)"],
+        overall_diff_risk="MODERATE",
+        signals=[
+            FilingDiffSignal(
+                section="Part I, Item 2 — MD&A",
+                change_type="DEMAND_LIQUIDITY_SHIFT",
+                severity="MEDIUM",
+                comparison_basis="Q3 2026 10-Q vs. Q2 2026 10-Q",
+                prior_excerpt="GAAP gross margin expected to remain above 76%.",
+                current_excerpt="Initial AI cluster provisioning reduced GAAP gross margin to 75.1%.",
+                analytical_implication="Supports AT-RISK gross margin status.",
+            )
+        ],
+        summary="Mixed WIDG filing changes with benign ASU cleanup and margin ramp commentary.",
+    )
+    return financials, transcript, filing_diff, memo
 
 
 class _DeterministicMockLLM:
     def __init__(self) -> None:
-        self._financials, self._transcript, self._memo = _widg_payloads()
+        self._financials, self._transcript, self._filing_diff, self._memo = _widg_payloads()
 
     def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
         parent = self
@@ -115,6 +137,8 @@ class _DeterministicMockLLM:
                     return parent._financials
                 if schema is TranscriptAnalysis:
                     return parent._transcript
+                if schema is FilingDiffAnalysis:
+                    return parent._filing_diff
                 if schema is InvestmentMemo:
                     return parent._memo
                 raise AssertionError(f"Unexpected schema {schema}")

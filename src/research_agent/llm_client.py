@@ -26,11 +26,13 @@ VALID_REASONING_EFFORTS: frozenset[str] = frozenset(
 DEFAULT_STAGE_REASONING_EFFORT: dict[str, str] = {
     "financial": "low",
     "transcript": "low",
+    "filing_diff": "low",
     "synthesis": "medium",
 }
 _STAGE_REASONING_ENV_VARS: dict[str, str] = {
     "financial": "LLM_FINANCIAL_REASONING_EFFORT",
     "transcript": "LLM_TRANSCRIPT_REASONING_EFFORT",
+    "filing_diff": "LLM_FILING_DIFF_REASONING_EFFORT",
     "synthesis": "LLM_SYNTHESIS_REASONING_EFFORT",
 }
 

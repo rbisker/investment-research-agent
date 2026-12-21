@@ -8,15 +8,16 @@ Built with **LangGraph**, **Pydantic v2**, and **NiceGUI**.
 
 ## Key Features
 
-- **Multi-Agent Orchestration (LangGraph):** Employs a parallel fan-out / barrier fan-in architecture where financial normalization and transcript red-flag analysis execute concurrently before converging into a final thesis pressure-test synthesis memo.
+- **Multi-Agent Orchestration (LangGraph):** Employs a parallel fan-out / barrier fan-in architecture where financial normalization, earnings transcript red-flag analysis, and SEC filing redline diff analysis execute concurrently before converging into a final thesis pressure-test synthesis memo.
 - **Deterministic Financial Arithmetic:** Completely eliminates LLM mental math by using strict Python `Decimal` computations for the pre-tax EBIT bridge and True Free Cash Flow reconciliations.
 - **Institutional Accounting Rules:** Automatically normalizes aggressive accounting:
   - Treats **Stock-Based Compensation (SBC)** as a real economic expense (never added back).
   - Enforces recurrence thresholds on restructuring/one-time charges ($< 2$ out of past 8 quarters).
   - Normalizes capitalized software/R&D additions under **ASC 350-40** into cash operating expenses and out of CapEx.
   - Monitors working capital distortions (DSO expansion, Accounts Receivable vs. revenue divergence).
-- **Earnings Call Qualitative Auditing:** Contrasts prepared executive remarks against unscripted analyst Q&A to identify hedging language, guidance caveats, and dodged/unanswered questions backed by verbatim quotes and speaker attributions.
-- **Adversarial Thesis Pressure-Testing:** Evaluates investment thesis pillars against primary filings and transcript evidence, grading each pillar (`INTACT`, `AT-RISK`, or `BROKEN`). Automatically falls back to a **Quarterly Takeaway Mode** when no thesis is supplied.
+- **Deterministic SEC Filing Redlines (`difflib`):** Extracts paragraph- and sentence-level diffs across sequential 10-Q and 10-K filings (zero LLM tokens for diffing)—comparing 10-K Risk Factors against the prior-year 10-K, capturing only new Item 1A risks on 10-Qs, and comparing MD&A and accounting-policy/contingency footnotes against the most recent prior filing—before classifying material edits (`NEW_RISK_FACTOR`, `NEW_FOOTNOTE`, `ACCOUNTING_POLICY_CHANGE`, `DEMAND_LIQUIDITY_SHIFT`, `CONTINGENCY_LITIGATION`, `STEALTH_KPI_REMOVAL`, or `BENIGN_OR_PROCEDURAL`) with full prior-filing audit logging.
+- **Earnings Call Qualitative Auditing:** Contrasts prepared executive remarks against unscripted analyst Q&A to identify hedging language, guidance caveats, withdrawn metrics (`WITHDRAWN_METRIC`), and dodged/unanswered questions backed by verbatim quotes and speaker attributions.
+- **Adversarial Thesis Pressure-Testing:** Evaluates investment thesis pillars against primary filings, filing redlines, and transcript evidence, grading each pillar (`INTACT`, `AT-RISK`, or `BROKEN`) without penalizing benign procedural edits. Automatically falls back to a **Quarterly Takeaway Mode** when no thesis is supplied.
 - **Dual Operating Modes & Modern Web UI:**
   - **Sample Company (Demo):** Instant, offline evaluation using bundled fixtures (`ACME`, `WIDG`).
   - **Live SEC EDGAR Ticker:** Automated retrieval of 10-Q/10-K filings, concurrent Item 2.02 8-K earnings releases, and footnote packets for live public equities, paired with **automated earnings call transcript importing via Alpha Vantage (`EARNINGS_CALL_TRANSCRIPT`) by default** when no transcript is uploaded.
@@ -38,16 +39,18 @@ Built with **LangGraph**, **Pydantic v2**, and **NiceGUI**.
 
 ## LangGraph Architecture
 
-The pipeline in [`src/research_agent/graph.py`](src/research_agent/graph.py) compiles a 4-node `StateGraph(ResearchState)` with parallel fan-out from `START` and a barrier fan-in before `END`:
+The pipeline in [`src/research_agent/graph.py`](src/research_agent/graph.py) compiles a 5-node `StateGraph(ResearchState)` with 3-way parallel fan-out from `START` and a barrier fan-in before `END`:
 
 
 ```mermaid
 flowchart LR
     START(["START"]) --> FIN["financial_analysis_node\n(LLM: SEC Filings & non-GAAP skill -> NormalizedFinancials)"]
     START --> TR["transcript_analysis_node\n(LLM: Earnings Call & red-flags skill -> TranscriptAnalysis,\nor skips if no transcript)"]
+    START --> DIFF["filing_diff_node\n(LLM: difflib Filing Redlines & filing-redlines skill ->\nFilingDiffAnalysis, or skips if no material diffs)"]
     FIN --> COMP["compute_financials_node\n(Deterministic Python Decimal: EBIT/FCF math, house rules & overrides)"]
     COMP --> SYN["thesis_synthesis_node\n(Barrier Fan-In LLM: Thesis Pressure-Test / Quarterly Takeaways -> InvestmentMemo)"]
     TR --> SYN
+    DIFF --> SYN
     SYN --> END_NODE(["END"])
 ```
 
@@ -61,11 +64,12 @@ investment-research-agent/
 ├── render.yaml                 # Cloud deployment specification
 ├── skills/                     # Institutional methodology rulebooks
 │   ├── non-gaap-adjustments/   # Accounting discipline & ASC 350-40 normalization
-│   ├── earnings-red-flags/     # Transcript evasion & hedging detection
+│   ├── earnings-red-flags/     # Transcript evasion, hedging & withdrawn metric detection
+│   ├── filing-redlines/        # SEC 10-Q/10-K redline diff classification
 │   └── thesis-pressure-test/   # Pillar decomposition & falsification rubric
 ├── fixtures/                   # Deterministic offline demo companies
-│   ├── acme_corp/              # Synthetic 10-Q excerpt, transcript, and thesis
-│   └── widget_co/              # Synthetic 10-Q excerpt, transcript, and thesis
+│   ├── acme_corp/              # Synthetic 10-Q excerpt, filing diffs, transcript & thesis
+│   └── widget_co/              # Synthetic 10-Q excerpt, filing diffs, transcript & thesis
 ├── transcripts/                # Transcripts archive (e.g., PANW)
 ├── src/research_agent/
 │   ├── __init__.py             # Package initialization & public surface
@@ -73,7 +77,7 @@ investment-research-agent/
 │   ├── llm_client.py           # OpenRouter/OpenAI factory, retries, fallback & cancellation
 │   ├── schemas.py              # Strict Pydantic contracts & ResearchState
 │   ├── compute_financials.py   # Deterministic Decimal EBIT/FCF compute engine
-│   ├── edgar_loader.py         # SEC EDGAR live packet builder & footnote extractor
+│   ├── edgar_loader.py         # SEC EDGAR live packet builder, footnotes & difflib redlines
 │   ├── transcript_loader.py    # Modular Alpha Vantage, local cache & file transcript providers
 │   ├── skill_loader.py         # YAML frontmatter + Markdown parser for skills
 │   ├── tools.py                # Fixture loaders & document extraction helpers
@@ -119,6 +123,7 @@ FALLBACK_MODEL=google/gemini-2.5-flash
 LLM_MAX_TOKENS=16000
 LLM_FINANCIAL_REASONING_EFFORT=low
 LLM_TRANSCRIPT_REASONING_EFFORT=low
+LLM_FILING_DIFF_REASONING_EFFORT=low
 LLM_SYNTHESIS_REASONING_EFFORT=medium
 ```
 
@@ -160,7 +165,7 @@ Then open `http://localhost:8080` in your browser (override the port via `PORT`;
 4. **Inspect Results Across Tabs:**
    - **Memo & Takeaways:** Thesis status badge (`INTACT`, `AT-RISK`, `BROKEN`, or `UNSPECIFIED`), filing/transcript provenance headers, executive summary, pillar verdicts, takeaways, and follow-up questions.
    - **House Financials:** GAAP Operating Income, House Adjusted EBIT, House Free Cash Flow, cash-flow period basis (`3M`, `6M_YTD`, `9M_YTD`), non-GAAP adjustments, and red flags.
-   - **Audit & Filings:** SEC filing provenance table, transcript metadata, execution audit log, raw JSON viewer, and **Export JSON** download.
+   - **Audit & Filings:** SEC source & prior comparison filing provenance tables, filing redline diff summary, transcript metadata, execution audit log, raw JSON viewer, and **Export JSON** download.
    - **Console:** Real-time pipeline milestones, application logs, LLM token-limit/fallback notices, and abort/error diagnostics.
 
 #### Option B: Run CLI Headless Research (Alternative to Web UI)

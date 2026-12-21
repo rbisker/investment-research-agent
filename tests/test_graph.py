@@ -24,6 +24,8 @@ from research_agent.compute_financials import (
 from research_agent.graph import build_research_graph, run_research
 from research_agent.schemas import (
     AdjustmentLineItem,
+    FilingDiffAnalysis,
+    FilingDiffSignal,
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
@@ -35,12 +37,14 @@ from research_agent.schemas import (
 from research_agent.tools import (
     extract_document_text,
     fetch_earnings_transcript,
+    fetch_filing_diff,
     fetch_filing_excerpt,
     fetch_financial_documents,
     fetch_investment_thesis,
     fetch_ir_presentation,
     fetch_press_release,
     load_financial_documents,
+    read_optional_filing_diff,
 )
 
 
@@ -172,6 +176,27 @@ def _sample_transcript_analysis() -> TranscriptAnalysis:
             )
         ],
         unanswered_analyst_questions=["What was exact Q3 2026 NDR?"],
+    )
+
+
+def _sample_filing_diff() -> FilingDiffAnalysis:
+    return FilingDiffAnalysis(
+        ticker="ACME",
+        current_filing="10-Q (Period 2026-09-30, Filed 2026-10-30)",
+        compared_filings=["10-Q (Period 2026-06-30, Filed 2026-07-31)"],
+        overall_diff_risk="ELEVATED",
+        signals=[
+            FilingDiffSignal(
+                section="Part I, Item 2 — MD&A",
+                change_type="STEALTH_KPI_REMOVAL",
+                severity="HIGH",
+                comparison_basis="Q3 2026 10-Q vs. Q2 2026 10-Q",
+                prior_excerpt="Our Net Dollar Retention (NDR) rate for the three months ended June 30, 2026 was 116.4%.",
+                current_excerpt="[REMOVED]",
+                analytical_implication="Quiet removal of quarterly NDR corroborates weakening retention.",
+            )
+        ],
+        summary="Removed quantitative NDR disclosure and extended installment billing terms.",
     )
 
 
@@ -489,6 +514,7 @@ class _MockResearchLLM:
         *,
         financials: NormalizedFinancials | None = None,
         transcript: TranscriptAnalysis | None = None,
+        filing_diff: FilingDiffAnalysis | None = None,
         memo: InvestmentMemo | None = None,
         reject_strict_schema: bool = False,
         fail_transcript: bool = False,
@@ -496,6 +522,7 @@ class _MockResearchLLM:
     ) -> None:
         self.financials = financials or _sample_financials()
         self.transcript = transcript or _sample_transcript_analysis()
+        self.filing_diff = filing_diff or _sample_filing_diff()
         self.memo = memo or _sample_memo()
         self.reject_strict_schema = reject_strict_schema
         self.fail_transcript = fail_transcript
@@ -517,6 +544,10 @@ class _MockResearchLLM:
                 raise RuntimeError("Simulated transcript LLM outage")
             self.calls.append(f"TranscriptAnalysis:{method or 'default'}")
             return _SchemaAwareMockRunnable(self.transcript)
+
+        if schema is FilingDiffAnalysis:
+            self.calls.append(f"FilingDiffAnalysis:{method or 'default'}")
+            return _SchemaAwareMockRunnable(self.filing_diff)
 
         if schema is InvestmentMemo:
             if self.fail_all_structured_for_memo:
@@ -551,9 +582,11 @@ def test_graph_topology_has_parallel_fan_out_and_barrier_fan_in() -> None:
 
     assert ("__start__", "financial_analysis_node") in edges
     assert ("__start__", "transcript_analysis_node") in edges
+    assert ("__start__", "filing_diff_node") in edges
     assert ("financial_analysis_node", "compute_financials_node") in edges
     assert ("compute_financials_node", "thesis_synthesis_node") in edges
     assert ("transcript_analysis_node", "thesis_synthesis_node") in edges
+    assert ("filing_diff_node", "thesis_synthesis_node") in edges
     assert ("thesis_synthesis_node", "__end__") in edges
 
 
@@ -575,6 +608,7 @@ def test_run_research_acme_parallel_compute_and_single_fan_in() -> None:
     assert final_state["financials"] is not None
     assert final_state["financials"].house_adjusted_ebit == 18.5
     assert final_state["transcript_analysis"] is not None
+    assert final_state["filing_diff_analysis"] is not None
     assert final_state["final_memo"] is not None
     assert "Pillar 1" in final_state["thesis_text"]
 
@@ -582,6 +616,7 @@ def test_run_research_acme_parallel_compute_and_single_fan_in() -> None:
     memo_calls = [c for c in mock_llm.calls if c.startswith("InvestmentMemo")]
     assert len(memo_calls) == 1
     assert '"house_adjusted_ebit": 18.5' in mock_llm.memo_inputs[0]
+    assert "STEALTH_KPI_REMOVAL" in mock_llm.memo_inputs[0]
 
 
 def test_structured_output_fallback_and_raw_json_recovery() -> None:
@@ -597,9 +632,11 @@ def test_structured_output_fallback_and_raw_json_recovery() -> None:
     assert final_state["source_filings"] == []
     assert final_state["financials"] is not None
     assert final_state["transcript_analysis"] is not None
+    assert final_state["filing_diff_analysis"] is not None
     assert final_state["final_memo"] is not None
     assert "NormalizedFinancials:function_calling" in mock_llm.calls
     assert "TranscriptAnalysis:function_calling" in mock_llm.calls
+    assert "FilingDiffAnalysis:function_calling" in mock_llm.calls
     assert "raw_json_invoke" in mock_llm.calls
 
 
@@ -781,9 +818,38 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
         ],
     )
 
+    widg_diff = FilingDiffAnalysis(
+        ticker="WIDG",
+        current_filing="10-Q (Period 2026-09-30, Filed 2026-10-29)",
+        compared_filings=["10-Q (Period 2026-06-30, Filed 2026-07-30)"],
+        overall_diff_risk="MODERATE",
+        signals=[
+            FilingDiffSignal(
+                section="Note 2 — Basis of Presentation & Recent Accounting Pronouncements",
+                change_type="BENIGN_OR_PROCEDURAL",
+                severity="INFORMATIONAL",
+                comparison_basis="Q3 2026 10-Q vs. Q2 2026 10-Q",
+                prior_excerpt="Evaluating ASU 2023-09.",
+                current_excerpt="Adopted ASU 2023-09 with no impact on revenue or cash flows.",
+                analytical_implication="Routine compliance update; does not warrant downgrading any pillar.",
+            ),
+            FilingDiffSignal(
+                section="Part I, Item 2 — MD&A",
+                change_type="DEMAND_LIQUIDITY_SHIFT",
+                severity="MEDIUM",
+                comparison_basis="Q3 2026 10-Q vs. Q2 2026 10-Q",
+                prior_excerpt="GAAP gross margin expected comfortably above 76%.",
+                current_excerpt="AI inference provisioning reduced GAAP gross margin to 75.1%.",
+                analytical_implication="Supports AT-RISK Pillar 2 status.",
+            ),
+        ],
+        summary="Benign ASU adoption + AI margin ramp commentary.",
+    )
+
     mock_llm = _MockResearchLLM(
         financials=widg_financials,
         transcript=widg_transcript,
+        filing_diff=widg_diff,
         memo=widg_memo,
     )
     final_state = run_research(
@@ -799,6 +865,8 @@ def test_widg_fixture_loading_and_mixed_end_to_end_pipeline() -> None:
 
     assert final_state["errors"] == []
     assert final_state["source_filings"] == []
+    assert final_state["filing_diff_analysis"] is not None
+    assert "BENIGN_OR_PROCEDURAL" in mock_llm.memo_inputs[0]
     assert final_state["financials"] is not None
     assert final_state["financials"].house_adjusted_ebit == 18.0
     assert final_state["financials"].house_free_cash_flow == 13.5
@@ -1126,6 +1194,7 @@ def test_fallback_model_resolution_and_byok_failover(
     # End-to-end failover: primary raises BYOK 429 error; fallback completes cleanly
     sample_fin = _sample_financials()
     sample_ta = _sample_transcript_analysis()
+    sample_diff = _sample_filing_diff()
     sample_memo = _sample_memo()
 
     class _FallbackClient:
@@ -1138,6 +1207,8 @@ def test_fallback_model_resolution_and_byok_failover(
                         return sample_fin
                     if schema is TranscriptAnalysis:
                         return sample_ta
+                    if schema is FilingDiffAnalysis:
+                        return sample_diff
                     if schema is InvestmentMemo:
                         return sample_memo
                     raise AssertionError(f"Unexpected schema {schema}")
@@ -1251,6 +1322,123 @@ def test_compute_financials_genuine_fcf_math_and_period_checks() -> None:
     updated_missing, audit_missing = apply_financial_overrides(missing_sbc_fin)
     assert updated_missing.house_free_cash_flow == 500.0
     assert any("Math check note:" in e for e in audit_missing)
+
+
+def test_filing_diff_fixtures_node_execution_and_balanced_synthesis() -> None:
+    """Verify ACME/WIDG sample diff fixtures, node skip/retry/error paths, and synthesis rules."""
+    acme_diff = fetch_filing_diff.invoke({"ticker": "ACME"})
+    widg_diff = fetch_filing_diff.invoke({"ticker": "WIDG"})
+    assert "Net Dollar Retention (NDR)" in acme_diff
+    assert "net-90 and net-120 payment structures" in acme_diff
+    assert "patent infringement" in acme_diff
+    assert "ASU 2023-09" in widg_diff
+    assert "Remaining Performance Obligations" in widg_diff
+    assert "workforce reductions extending through mid-2027" in widg_diff
+    assert read_optional_filing_diff("NONEXISTENT_TICKER") == ""
+
+    # 1. Empty diff skips LLM cleanly (and still records compared_filings in audit_trail when provided)
+    skipped = graph._filing_diff_node({"ticker": "EMPTY", "filing_diff_text": ""})
+    assert skipped == {"filing_diff_analysis": None}
+
+    from research_agent.schemas import FilingAuditRecord
+
+    prior_rec = FilingAuditRecord(
+        form="10-Q",
+        filing_date="2026-07-31",
+        period_of_report="2026-06-30",
+        accession_number="0001-26-000002",
+        description="Prior periodic filing compared for redline diffs",
+    )
+    skipped_with_prior = graph._filing_diff_node(
+        {"ticker": "EMPTY", "filing_diff_text": "", "compared_filings": [prior_rec]}
+    )
+    assert skipped_with_prior["filing_diff_analysis"] is None
+    assert len(skipped_with_prior["audit_trail"]) == 1
+    assert "0001-26-000002" in skipped_with_prior["audit_trail"][0]
+    assert "No material redline changes detected" in skipped_with_prior["audit_trail"][0]
+
+    # 2. Oversized diff condenses and retries on token-limit error
+    huge_diff = "# TEST — Redline\n" + ("\n".join(f"- Line {i} material change" for i in range(4000)))
+    sample_diff = _sample_filing_diff()
+
+    class _DiffRetryLLM:
+        def __init__(self) -> None:
+            self.prompt_lengths: list[int] = []
+
+        def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+            parent = self
+            assert schema is FilingDiffAnalysis
+
+            class _Runner:
+                def invoke(self, messages: list[Any]) -> BaseModel:
+                    parent.prompt_lengths.append(sum(len(str(m.content)) for m in messages))
+                    if len(parent.prompt_lengths) == 1:
+                        raise RuntimeError("Response hit length limit")
+                    return sample_diff
+
+            return _Runner()
+
+    retry_llm = _DiffRetryLLM()
+    retry_res = graph._filing_diff_node(
+        {"ticker": "ACME", "filing_diff_text": huge_diff},
+        llm=retry_llm,
+    )
+    assert "errors" not in retry_res
+    assert len(retry_llm.prompt_lengths) == 2
+    assert retry_llm.prompt_lengths[1] < retry_llm.prompt_lengths[0]
+    assert retry_res["filing_diff_analysis"] == sample_diff
+
+    # 3. Failing LLM isolates error cleanly
+    class _FailingDiffLLM:
+        def with_structured_output(self, _schema: type[BaseModel], **_kwargs: Any) -> Any:
+            class _Runner:
+                def invoke(self, _messages: list[Any]) -> BaseModel:
+                    raise RuntimeError("Diff endpoint down")
+
+            return _Runner()
+
+    err_res = graph._filing_diff_node(
+        {"ticker": "ACME", "filing_diff_text": acme_diff},
+        llm=_FailingDiffLLM(),
+    )
+    assert err_res["filing_diff_analysis"] is None
+    assert "filing_diff_node failed for 'ACME'" in err_res["errors"][0]
+
+    # 4. Synthesis prompt incorporates FilingDiffAnalysis and balanced non-downgrade guidance
+    benign_diff = FilingDiffAnalysis(
+        ticker="WIDG",
+        current_filing="10-Q (Period 2026-09-30)",
+        compared_filings=["10-Q (Period 2026-06-30)"],
+        overall_diff_risk="LOW",
+        signals=[
+            FilingDiffSignal(
+                section="Note 2 — Accounting Pronouncements",
+                change_type="BENIGN_OR_PROCEDURAL",
+                severity="INFORMATIONAL",
+                comparison_basis="Q3 2026 10-Q vs. Q2 2026 10-Q",
+                current_excerpt="Adopted ASU 2023-09 with no financial impact.",
+                analytical_implication="Neutral compliance roll-forward; no thesis impact.",
+            )
+        ],
+        summary="Routine compliance update only.",
+    )
+    messages = graph._build_synthesis_messages(
+        ticker="WIDG",
+        thesis_text="Pillar 1: NDR >= 115%.",
+        financials=_sample_financials(),
+        transcript_analysis=None,
+        filing_diff_analysis=benign_diff,
+        upstream_errors=[],
+        source_filings=[],
+        transcript_metadata=None,
+        period_warnings=[],
+    )
+    sys_content = str(messages[0].content)
+    human_content = str(messages[1].content)
+    assert "do NOT downgrade a pillar" in sys_content
+    assert "### FilingDiffAnalysis" in human_content
+    assert "Adopted ASU 2023-09" in human_content
+
 
 
 

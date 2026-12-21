@@ -38,6 +38,7 @@ from research_agent.llm_client import (
 )
 from research_agent.schemas import (
     FilingAuditRecord,
+    FilingDiffAnalysis,
     InvestmentMemo,
     NormalizedFinancials,
     ResearchState,
@@ -50,6 +51,7 @@ from research_agent.tools import (
     fetch_financial_documents,
     fetch_investment_thesis,
     has_local_fixture,
+    read_optional_filing_diff,
 )
 from research_agent.transcript_loader import (
     TranscriptProvider,
@@ -76,6 +78,8 @@ __all__ = [
 
 DEFAULT_MAX_TRANSCRIPT_CHARS = 36_000
 DEFAULT_COMPACT_TRANSCRIPT_CHARS = 18_000
+DEFAULT_MAX_FILING_DIFF_CHARS = 32_000
+DEFAULT_COMPACT_FILING_DIFF_CHARS = 16_000
 
 logger = logging.getLogger(__name__)
 
@@ -84,16 +88,18 @@ _QA_HEADING_RE = re.compile(
 )
 
 NODE_PROGRESS: dict[str, tuple[int, str]] = {
-    "financial_analysis_node": (50, "Completed SEC filing & non-GAAP financial analysis"),
-    "compute_financials_node": (65, "Verified deterministic EBIT/FCF math & financial overrides"),
-    "transcript_analysis_node": (85, "Completed earnings call transcript analysis"),
+    "financial_analysis_node": (40, "Completed SEC filing & non-GAAP financial analysis"),
+    "compute_financials_node": (55, "Verified deterministic EBIT/FCF math & financial overrides"),
+    "transcript_analysis_node": (75, "Completed earnings call transcript analysis"),
+    "filing_diff_node": (95, "Completed SEC filing redline diff analysis"),
     "thesis_synthesis_node": (100, "Synthesized final investment research memo"),
 }
 
 _NODE_PROGRESS_WEIGHTS: dict[str, int] = {
-    "financial_analysis_node": 30,
+    "financial_analysis_node": 20,
     "compute_financials_node": 15,
     "transcript_analysis_node": 20,
+    "filing_diff_node": 20,
 }
 
 _APPEND_LIST_STATE_KEYS: frozenset[str] = frozenset({"errors", "audit_trail"})
@@ -517,6 +523,165 @@ def _transcript_analysis_node(
 
 
 # ---------------------------------------------------------------------------
+# SEC Filing Redline Diff Node Helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_node_filing_diff(state: ResearchState, ticker: str) -> str:
+    """Resolve deterministic SEC filing diff text from state, fixture, or EDGAR packet."""
+    raw_diff = state.get("filing_diff_text")
+    if raw_diff is not None:
+        return str(raw_diff).strip()
+
+    if has_local_fixture(ticker):
+        return read_optional_filing_diff(ticker)
+
+    packet = state.get("preloaded_edgar_packet")
+    if isinstance(packet, Mapping):
+        return str(packet.get("filing_diff_text") or "").strip()
+
+    return ""
+
+
+def _build_filing_diff_messages(
+    ticker: str,
+    skill_prompt: str,
+    diff_chunk: str,
+    *,
+    strict_concise: bool,
+) -> list[Any]:
+    """Construct System + Human messages for SEC filing redline diff analysis."""
+    concise_rule = (
+        "CRITICAL: Keep output ultra-concise (at most 5 FilingDiffSignal items, "
+        "brief excerpts <= 35 words each) so JSON stays within output token limits."
+        if strict_concise
+        else (
+            "Keep output concise: report the 4-8 most material FilingDiffSignal items "
+            "with focused verbatim excerpts (<= 50 words each) and crisp 1-2 sentence "
+            "implications. Classify neutral updates honestly as BENIGN_OR_PROCEDURAL."
+        )
+    )
+    system_msg = SystemMessage(
+        content=(
+            f"{skill_prompt}\n\n"
+            "You are executing the SEC Filing Redline Diff Analysis step of an institutional "
+            "equity research workflow. Inspect deterministic diffs against prior periodic "
+            "filings, classify each change accurately, and avoid fabricating negative red "
+            f"flags from benign compliance edits.\n\n{concise_rule}"
+        )
+    )
+    human_msg = HumanMessage(
+        content=(
+            f"Analyze the deterministic SEC filing redlines below for ticker '{ticker}' "
+            "and produce the structured FilingDiffAnalysis output.\n\n"
+            f"{diff_chunk}"
+        )
+    )
+    return [system_msg, human_msg]
+
+
+def _filing_diff_node(
+    state: ResearchState,
+    *,
+    llm: Any | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Analyze deterministic prior-filing redlines to surface material prose/policy shifts."""
+    ticker = state["ticker"].strip().upper()
+    try:
+        _check_cancelled(cancel_event)
+        compared_records = [
+            FilingAuditRecord.model_validate(rec)
+            for rec in (state.get("compared_filings") or [])
+        ]
+        if not compared_records:
+            packet = state.get("preloaded_edgar_packet")
+            if isinstance(packet, Mapping):
+                compared_records = [
+                    FilingAuditRecord.model_validate(rec)
+                    for rec in (packet.get("compared_source_filings") or [])
+                ]
+
+        compared_audit_entries = [
+            (
+                f"Compared prior SEC {rec.form} for redline diffing "
+                f"(filed {rec.filing_date or 'Unknown'}, "
+                f"period {rec.period_of_report or 'N/A'}, "
+                f"accession {rec.accession_number or 'N/A'}): "
+                f"{rec.description or 'Prior periodic filing'}"
+            )
+            for rec in compared_records
+        ]
+
+        diff_text = _resolve_node_filing_diff(state, ticker)
+        if not diff_text:
+            empty_result: dict[str, Any] = {"filing_diff_analysis": None}
+            if compared_audit_entries:
+                empty_result["audit_trail"] = [
+                    f"{entry} [No material redline changes detected]"
+                    for entry in compared_audit_entries
+                ]
+            return empty_result
+
+        skill_prompt = get_skill_prompt("filing-redlines")
+        client, fallback_client = _resolve_llm_with_fallback(llm, stage="filing_diff")
+        budgeted_diff = _slice_at_line_boundary(diff_text, DEFAULT_MAX_FILING_DIFF_CHARS)
+
+        try:
+            analysis = _invoke_structured(
+                client,
+                FilingDiffAnalysis,
+                _build_filing_diff_messages(
+                    ticker, skill_prompt, budgeted_diff, strict_concise=False
+                ),
+                retry_on_token_limit=False,
+                fallback_llm=fallback_client,
+                cancel_event=cancel_event,
+            )
+        except ResearchCancelledError:
+            raise
+        except Exception as first_exc:
+            if not _is_token_limit_error(first_exc):
+                raise
+            _check_cancelled(cancel_event)
+            retry_client, bumped = _with_bumped_max_tokens(client)
+            logger.warning(
+                "filing_diff_node hit token limit for '%s'; retrying with condensed "
+                "%d-char diff%s.",
+                ticker,
+                DEFAULT_COMPACT_FILING_DIFF_CHARS,
+                f" and max_tokens={bumped}" if bumped is not None else "",
+            )
+            compact_diff = _slice_at_line_boundary(
+                diff_text, DEFAULT_COMPACT_FILING_DIFF_CHARS
+            )
+            analysis = _invoke_structured(
+                retry_client,
+                FilingDiffAnalysis,
+                _build_filing_diff_messages(
+                    ticker, skill_prompt, compact_diff, strict_concise=True
+                ),
+                fallback_llm=fallback_client,
+                cancel_event=cancel_event,
+            )
+
+        _check_cancelled(cancel_event)
+        compared_label = ", ".join(analysis.compared_filings) or "prior periodic filings"
+        audit_entry = (
+            f"Evaluated SEC filing redlines for {analysis.current_filing} vs. {compared_label} "
+            f"({len(analysis.signals)} signal(s), risk={analysis.overall_diff_risk})."
+        )
+        return {
+            "filing_diff_analysis": analysis,
+            "audit_trail": [*compared_audit_entries, audit_entry],
+        }
+    except ResearchCancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return _node_error("filing_diff_node", ticker, exc, filing_diff_analysis=None)
+
+
+# ---------------------------------------------------------------------------
 # Thesis Synthesis Node Helpers
 # ---------------------------------------------------------------------------
 
@@ -560,6 +725,7 @@ def _build_synthesis_messages(
     thesis_text: str,
     financials: NormalizedFinancials | None,
     transcript_analysis: TranscriptAnalysis | None,
+    filing_diff_analysis: FilingDiffAnalysis | None,
     upstream_errors: Sequence[str],
     source_filings: Sequence[FilingAuditRecord],
     transcript_metadata: TranscriptAuditRecord | None,
@@ -582,14 +748,25 @@ def _build_synthesis_messages(
             "NOT PROVIDED (no earnings transcript available; synthesize strictly "
             "from SEC filings and verified normalized financials)"
         )
+    if filing_diff_analysis is not None:
+        filing_diff_json = filing_diff_analysis.model_dump_json(indent=2)
+    elif any("filing_diff_node failed" in err for err in upstream_errors):
+        filing_diff_json = "UNAVAILABLE (filing diff analysis branch failed)"
+    else:
+        filing_diff_json = (
+            "NOT PROVIDED (no prior-filing redline diffs available or no material changes detected)"
+        )
     errors_block = "\n".join(f"- {err}" for err in upstream_errors) if upstream_errors else "None"
 
     if thesis_text:
         mode_instruction = (
             "OPERATING MODE: THESIS MODE. Decompose the investment thesis into "
             "falsifiable pillars, grade each pillar ('INTACT', 'AT-RISK', or 'BROKEN') "
-            "against the verified house-normalized financials and transcript signals, "
-            "and roll up overall_thesis_status."
+            "against the verified house-normalized financials, transcript signals, and "
+            "filing redlines, and roll up overall_thesis_status. Cite specific filing "
+            "diff sections/comparisons when relevant, and do NOT downgrade a pillar "
+            "solely because of filing edits unless the change carries a direct negative "
+            "implication for that pillar."
         )
         thesis_section = thesis_text
     else:
@@ -597,13 +774,13 @@ def _build_synthesis_messages(
             "OPERATING MODE: QUARTERLY TAKEAWAY MODE (no thesis provided). "
             "You MUST set `pillar_verdicts = []` and `overall_thesis_status = "
             '"UNSPECIFIED"`. Do NOT fabricate or infer thesis pillars. Instead, '
-            "synthesize the quarter's primary fundamental, accounting-quality, and "
-            "management-commentary takeaways into `executive_summary`, "
+            "synthesize the quarter's primary fundamental, accounting-quality, "
+            "filing-redline, and management-commentary takeaways into `executive_summary`, "
             "`key_financial_takeaways` (5-7 concrete, citation-backed bullets covering "
             "GAAP vs. House EBIT/FCF bridges, ASC 350-40/SBC/restructuring impacts, "
-            "gross margin & RPO/working-capital trends, and transcript tone/guidance/"
-            "withdrawn-metric/evasive Q&A signals if present), and "
-            "`recommended_follow_up_questions`."
+            "gross margin & RPO/working-capital trends, material SEC filing redlines, "
+            "and transcript tone/guidance/withdrawn-metric/evasive Q&A signals if present), "
+            "and `recommended_follow_up_questions`."
         )
         thesis_section = (
             "NOT PROVIDED — operating in Quarterly Takeaway Mode "
@@ -637,8 +814,8 @@ def _build_synthesis_messages(
             f"{skill_prompt}\n\n"
             "You are executing the Thesis Synthesis step of an institutional equity "
             f"research workflow.\n{mode_instruction}\n"
-            "When citing SEC filings or management earnings commentary, reference "
-            "the exact filing dates and transcript quarter/date from provenance."
+            "When citing SEC filings, filing redline diffs, or management earnings commentary, "
+            "reference the exact filing dates, compared filings, and transcript quarter/date."
         )
     )
     human_msg = HumanMessage(
@@ -650,6 +827,7 @@ def _build_synthesis_messages(
             f"### Investment Thesis\n{thesis_section}\n\n"
             f"### Verified NormalizedFinancials\n{financials_json}\n\n"
             f"### TranscriptAnalysis\n{transcript_json}\n\n"
+            f"### FilingDiffAnalysis\n{filing_diff_json}\n\n"
             f"### Upstream Pipeline Errors\n{errors_block}"
         )
     )
@@ -660,6 +838,7 @@ def _apply_memo_safeguards(
     memo: InvestmentMemo,
     thesis_text: str,
     source_filings: list[FilingAuditRecord],
+    compared_filings: list[FilingAuditRecord],
     transcript_metadata: TranscriptAuditRecord | None,
 ) -> InvestmentMemo:
     """Enforce deterministic provenance propagation and thesis roll-up rules.
@@ -670,6 +849,7 @@ def _apply_memo_safeguards(
     """
     memo_updates: dict[str, Any] = {
         "source_filings": source_filings,
+        "compared_filings": compared_filings,
         "transcript_metadata": transcript_metadata,
     }
     if not thesis_text:
@@ -708,6 +888,10 @@ def _thesis_synthesis_node(
             FilingAuditRecord.model_validate(rec)
             for rec in (state.get("source_filings") or [])
         ]
+        compared_filings = [
+            FilingAuditRecord.model_validate(rec)
+            for rec in (state.get("compared_filings") or [])
+        ]
         raw_transcript_meta = state.get("transcript_metadata")
         transcript_metadata = (
             TranscriptAuditRecord.model_validate(raw_transcript_meta)
@@ -734,6 +918,7 @@ def _thesis_synthesis_node(
             thesis_text=thesis_text,
             financials=state.get("financials"),
             transcript_analysis=state.get("transcript_analysis"),
+            filing_diff_analysis=state.get("filing_diff_analysis"),
             upstream_errors=state.get("errors") or [],
             source_filings=source_filings,
             transcript_metadata=transcript_metadata,
@@ -749,7 +934,7 @@ def _thesis_synthesis_node(
         )
         _check_cancelled(cancel_event)
         memo = _apply_memo_safeguards(
-            memo, thesis_text, source_filings, transcript_metadata
+            memo, thesis_text, source_filings, compared_filings, transcript_metadata
         )
         result: dict[str, Any] = {
             "thesis_text": thesis_text,
@@ -774,12 +959,14 @@ def build_research_graph(
     *,
     cancel_event: threading.Event | None = None,
 ):
-    """Build and compile the 4-node parallel fan-out / barrier fan-in LangGraph.
+    """Build and compile the 5-node parallel fan-out / barrier fan-in LangGraph.
 
-    Wires ``financial_analysis_node -> compute_financials_node`` in parallel with
-    ``transcript_analysis_node``, converging via a single barrier edge into
-    ``thesis_synthesis_node``. Explicit node names are required alongside
-    ``functools.partial`` callables.
+    Wires three parallel branches from ``START``:
+      1. ``financial_analysis_node -> compute_financials_node``
+      2. ``transcript_analysis_node``
+      3. ``filing_diff_node``
+    converging via a single barrier edge into ``thesis_synthesis_node``. Explicit
+    node names are required alongside ``functools.partial`` callables.
     """
     builder = StateGraph(ResearchState)
 
@@ -798,18 +985,23 @@ def build_research_graph(
         partial(_transcript_analysis_node, llm=llm, cancel_event=cancel_event),
     )
     builder.add_node(
+        "filing_diff_node",
+        partial(_filing_diff_node, llm=llm, cancel_event=cancel_event),
+    )
+    builder.add_node(
         "thesis_synthesis_node",
         partial(_thesis_synthesis_node, llm=llm, cancel_event=cancel_event),
     )
 
-    # Fan-out from START into two parallel branches
+    # Fan-out from START into three parallel branches
     builder.add_edge(START, "financial_analysis_node")
     builder.add_edge("financial_analysis_node", "compute_financials_node")
     builder.add_edge(START, "transcript_analysis_node")
+    builder.add_edge(START, "filing_diff_node")
 
-    # Barrier fan-in: thesis_synthesis_node runs once after both branches finish
+    # Barrier fan-in: thesis_synthesis_node runs once after all three branches finish
     builder.add_edge(
-        ["compute_financials_node", "transcript_analysis_node"],
+        ["compute_financials_node", "transcript_analysis_node", "filing_diff_node"],
         "thesis_synthesis_node",
     )
     builder.add_edge("thesis_synthesis_node", END)
@@ -836,9 +1028,11 @@ def _make_initial_state(
     ticker: str,
     thesis_text: str,
     transcript_text: str,
+    filing_diff_text: str = "",
     footnote_topics: list[str] | None,
     extra_footnote_keywords: dict[str, list[str]] | None,
     financial_overrides: dict[str, Any] | None,
+    compared_filings: list[FilingAuditRecord] | None = None,
     transcript_metadata: TranscriptAuditRecord | None = None,
     preloaded_packet: dict[str, Any] | None = None,
     halted_reason: str | None = None,
@@ -849,13 +1043,16 @@ def _make_initial_state(
         "ticker": ticker,
         "thesis_text": thesis_text,
         "transcript_text": transcript_text,
+        "filing_diff_text": filing_diff_text,
         "footnote_topics": footnote_topics,
         "extra_footnote_keywords": extra_footnote_keywords,
         "financial_overrides": financial_overrides,
         "financials": None,
         "transcript_analysis": None,
+        "filing_diff_analysis": None,
         "final_memo": None,
         "source_filings": [],
+        "compared_filings": compared_filings if compared_filings is not None else [],
         "transcript_metadata": transcript_metadata,
         "audit_trail": audit_trail if audit_trail is not None else [],
         "errors": [],
@@ -913,6 +1110,13 @@ def _compute_progress_update(
             and not node_errors
         ):
             message = "Skipped earnings transcript analysis (no transcript provided)"
+        elif (
+            node_name == "filing_diff_node"
+            and isinstance(node_update, Mapping)
+            and node_update.get("filing_diff_analysis") is None
+            and not node_errors
+        ):
+            message = "Skipped SEC filing redline analysis (no material diffs available)"
     elif node_name in NODE_PROGRESS:
         target_pct, message = NODE_PROGRESS[node_name]
         next_pct = max(last_pct, target_pct)
@@ -1026,14 +1230,34 @@ def run_research(
     )
     _check_cancelled(cancel_event)
 
+    resolved_filing_diff = (
+        read_optional_filing_diff(normalized_ticker)
+        if has_local_fixture(normalized_ticker)
+        else (
+            str(preloaded_packet.get("filing_diff_text") or "").strip()
+            if isinstance(preloaded_packet, Mapping)
+            else ""
+        )
+    )
+    resolved_compared_filings = (
+        [
+            FilingAuditRecord.model_validate(rec)
+            for rec in (preloaded_packet.get("compared_source_filings") or [])
+        ]
+        if isinstance(preloaded_packet, Mapping)
+        else []
+    )
+
     graph = build_research_graph(llm=llm, cancel_event=cancel_event)
     initial_state = _make_initial_state(
         ticker=normalized_ticker,
         thesis_text=resolved_thesis,
         transcript_text=resolved_transcript,
+        filing_diff_text=resolved_filing_diff,
         footnote_topics=normalized_topics,
         extra_footnote_keywords=normalized_extra_kw,
         financial_overrides=financial_overrides,
+        compared_filings=resolved_compared_filings,
         transcript_metadata=transcript_metadata,
         preloaded_packet=preloaded_packet,
     )

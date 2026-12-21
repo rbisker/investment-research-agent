@@ -204,6 +204,92 @@ class TranscriptAnalysis(BaseModel):
     )
 
 
+class FilingDiffSignal(BaseModel):
+    """Material textual change or disclosure addition/removal detected across SEC filings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    section: str = Field(
+        ...,
+        description=(
+            "Filing section or footnote containing the change (e.g., 'Part II, Item 1A — "
+            "Risk Factors', 'Part I, Item 2 — MD&A', or 'Note 3 — Revenue Recognition')."
+        ),
+    )
+    change_type: Literal[
+        "NEW_RISK_FACTOR",
+        "NEW_FOOTNOTE",
+        "ACCOUNTING_POLICY_CHANGE",
+        "DEMAND_LIQUIDITY_SHIFT",
+        "CONTINGENCY_LITIGATION",
+        "STEALTH_KPI_REMOVAL",
+        "BENIGN_OR_PROCEDURAL",
+    ] = Field(
+        ...,
+        description=(
+            "Classification of the SEC filing change: "
+            "'NEW_RISK_FACTOR' for newly added or materially expanded risk factor language, "
+            "'NEW_FOOTNOTE' for a newly introduced accounting or disclosure footnote, "
+            "'ACCOUNTING_POLICY_CHANGE' for edits to revenue recognition, critical estimates, or capitalization policies, "
+            "'DEMAND_LIQUIDITY_SHIFT' for softened demand, RPO/backlog, margin, or liquidity phrasing in MD&A, "
+            "'CONTINGENCY_LITIGATION' for new or escalated legal, regulatory, or loss-contingency disclosures, "
+            "'STEALTH_KPI_REMOVAL' for quiet omission or redefinition of a previously reported KPI, or "
+            "'BENIGN_OR_PROCEDURAL' for routine date roll-forwards, ASU adoptions, or neutral clarifications."
+        ),
+    )
+    severity: Literal["HIGH", "MEDIUM", "LOW", "INFORMATIONAL"] = Field(
+        ...,
+        description="Materiality assessment of the change for fundamental credit/equity risk.",
+    )
+    comparison_basis: str = Field(
+        ...,
+        description="Exact filings compared for this section (e.g., 'Q3 2026 10-Q vs. Q2 2026 10-Q').",
+    )
+    prior_excerpt: str | None = Field(
+        default=None,
+        description="Relevant excerpt from the prior filing for modified or removed prose; null if newly added.",
+    )
+    current_excerpt: str = Field(
+        ...,
+        description="Relevant excerpt from the current filing (or description of removed text).",
+    )
+    analytical_implication: str = Field(
+        ...,
+        description=(
+            "Objective interpretation of what the textual edit signals for fundamentals, "
+            "accounting quality, or investment thesis risk (note explicitly if neutral/benign)."
+        ),
+    )
+
+
+class FilingDiffAnalysis(BaseModel):
+    """Structured analysis of deterministic redline diffs across sequential SEC periodic filings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str = Field(..., description="Equity ticker symbol.")
+    current_filing: str = Field(
+        ...,
+        description="Current periodic filing evaluated (form, period of report, and filing date).",
+    )
+    compared_filings: list[str] = Field(
+        default_factory=list,
+        description="Prior periodic filings (10-Q and/or 10-K) compared against the current filing.",
+    )
+    overall_diff_risk: Literal["ELEVATED", "MODERATE", "LOW", "NONE"] = Field(
+        ...,
+        description="Aggregate risk assessment across all detected redline changes.",
+    )
+    signals: list[FilingDiffSignal] = Field(
+        default_factory=list,
+        description="Evidence-backed material changes identified across the filing redlines.",
+    )
+    summary: str = Field(
+        ...,
+        description="Concise summary of the most consequential filing changes or confirmation that diffs are routine.",
+    )
+
+
 class ThesisPillarVerdict(BaseModel):
     """Adversarial pressure-test verdict for a single investment thesis pillar."""
 
@@ -301,6 +387,13 @@ class InvestmentMemo(BaseModel):
         default_factory=list,
         description="Structured SEC EDGAR provenance records for all filings consumed in this memo.",
     )
+    compared_filings: list[FilingAuditRecord] = Field(
+        default_factory=list,
+        description=(
+            "Structured SEC EDGAR provenance records for prior-period 10-Q/10-K filings "
+            "compared during redline diffing."
+        ),
+    )
     transcript_metadata: TranscriptAuditRecord | None = Field(
         default=None,
         description=(
@@ -322,13 +415,16 @@ class ResearchState(TypedDict):
     ticker: str
     thesis_text: str
     transcript_text: NotRequired[str]
+    filing_diff_text: NotRequired[str]
     footnote_topics: NotRequired[list[str] | None]
     extra_footnote_keywords: NotRequired[dict[str, list[str]] | None]
     financial_overrides: NotRequired[dict[str, Any] | None]
     financials: NormalizedFinancials | None
     transcript_analysis: TranscriptAnalysis | None
+    filing_diff_analysis: NotRequired[FilingDiffAnalysis | None]
     final_memo: InvestmentMemo | None
     source_filings: NotRequired[list[FilingAuditRecord]]
+    compared_filings: NotRequired[list[FilingAuditRecord]]
     transcript_metadata: NotRequired[TranscriptAuditRecord | None]
     preloaded_edgar_packet: NotRequired[dict[str, Any] | None]
     halted_reason: NotRequired[str | None]

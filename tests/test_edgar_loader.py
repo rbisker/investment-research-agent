@@ -316,6 +316,16 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
         ),
     ]
 
+    compared_records = [
+        FilingAuditRecord(
+            form="10-Q",
+            filing_date="2026-07-31",
+            period_of_report="2026-06-30",
+            accession_number="0001111111-26-000005",
+            description="Prior periodic filing compared for redline diffs",
+        )
+    ]
+
     def _fake_load_live_edgar_packet(
         ticker: str,
         *,
@@ -331,7 +341,9 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
         )
         return {
             "filing_text": f"Live EDGAR packet for {ticker} (9M_YTD cash flows)",
+            "filing_diff_text": "",
             "source_filings": expected_records,
+            "compared_source_filings": compared_records,
         }
 
     monkeypatch.setattr(graph, "load_live_edgar_packet", _fake_load_live_edgar_packet)
@@ -411,9 +423,12 @@ def test_unknown_ticker_falls_back_to_live_edgar_and_skips_missing_transcript(
     assert state["final_memo"].overall_thesis_status == "UNSPECIFIED"
     assert state["final_memo"].pillar_verdicts == []
     assert state["source_filings"] == expected_records
+    assert state["compared_filings"] == compared_records
     assert state["final_memo"].source_filings == expected_records
+    assert state["final_memo"].compared_filings == compared_records
     assert any("0001111111-26-000010" in entry for entry in state["audit_trail"])
     assert any("0001111111-26-000009" in entry for entry in state["audit_trail"])
+    assert any("0001111111-26-000005" in entry for entry in state["audit_trail"])
     assert "0001111111-26-000010" in mock_llm.memo_inputs[0]
     assert "Live EDGAR packet for LIVECO" in mock_llm.financial_inputs[0]
     assert "Filing provenance: source=sec_edgar;" in mock_llm.financial_inputs[0]
@@ -725,3 +740,287 @@ def test_only_earnings_release_8ks_with_item_202_are_retrieved_or_parsed(
     ]
     assert "Valid Q3 earnings press release." in packet["filing_text"]
     assert "Non-earnings 8-K" not in packet["filing_text"]
+
+
+class _ConfigurablePeriodicObj:
+    """Minimal mock ``edgartools`` 10-Q/10-K object with configurable items and notes."""
+
+    def __init__(
+        self,
+        *,
+        company: str = "Diff Corp.",
+        period_of_report: str,
+        filing_date: str,
+        fiscal_period: str = "Q3",
+        items: dict[tuple[str, str], str] | None = None,
+        notes: list[_FakeNote] | None = None,
+    ) -> None:
+        self.company = company
+        self.period_of_report = period_of_report
+        self.filing_date = filing_date
+        self.financials = _FakeFinancials(
+            fiscal_period=fiscal_period,
+            cf_period_label="Twelve Months Ended" if fiscal_period == "FY" else "Nine Months Ended",
+        )
+        self._items = items or {}
+        self.notes = notes or []
+
+    def get_item_with_part(self, part: str, item: str) -> str:
+        return self._items.get((part, item), "")
+
+
+class _MultiPeriodicEdgarModule:
+    """Mock ``edgar`` module supporting multiple 10-Q and 10-K filings."""
+
+    def __init__(
+        self,
+        *,
+        tenq_filings: list[Any],
+        tenk_filings: list[Any],
+        eightk_filings: list[Any] | None = None,
+    ) -> None:
+        self._tenq_filings = tenq_filings
+        self._tenk_filings = tenk_filings
+        self._eightk_filings = eightk_filings or []
+
+    def set_identity(self, _identity: str) -> None:
+        pass
+
+    def Company(self, ticker: str) -> Any:
+        tenqs = self._tenq_filings
+        tenks = self._tenk_filings
+        eightks = self._eightk_filings
+
+        class _FakeCompany:
+            name = f"{ticker} Inc."
+
+            def get_filings(self, *, form: str) -> _FakeFilingsCollection:
+                if form == "10-Q":
+                    return _FakeFilingsCollection(tenqs)
+                if form == "10-K":
+                    return _FakeFilingsCollection(tenks)
+                if form == "8-K":
+                    return _FakeFilingsCollection(eightks)
+                return _FakeFilingsCollection([])
+
+        return _FakeCompany()
+
+
+def test_10k_diff_uses_prior_10k_for_risk_factors_and_most_recent_for_mda_and_notes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fy26_obj = _ConfigurablePeriodicObj(
+        period_of_report="2026-12-31",
+        filing_date="2027-02-18",
+        fiscal_period="FY",
+        items={
+            ("Part I", "Item 1A"): (
+                "Unchanged cybersecurity compliance risk paragraph.\n\n"
+                "We operate globally across regulated enterprise markets. We could potentially "
+                "face GPU supply constraints in future quarters.\n\n"
+                "Take-or-pay AI hosting commitments may pressure gross margin if demand lags."
+            ),
+            ("Part II", "Item 7"): (
+                "Revenue grew 14% YoY. Management observed longer enterprise sales cycles in Q4."
+            ),
+        },
+        notes=[
+            _FakeNote(
+                "Note 2 — Summary of Significant Accounting Policies",
+                "We amortize deferred sales commissions over 5 years using expected customer life.",
+            ),
+            _FakeNote(
+                "Note 3 — Revenue Recognition",
+                "Custom enterprise contracts now permit net-120 installment billing schedules.",
+            ),
+        ],
+    )
+    q3_26_obj = _ConfigurablePeriodicObj(
+        period_of_report="2026-09-30",
+        filing_date="2026-10-30",
+        fiscal_period="Q3",
+        items={
+            ("Part I", "Item 2"): (
+                "Revenue grew 14% YoY. Enterprise demand remained healthy across all tiers."
+            ),
+            # Q3 10-Q omits full Risk Factors
+        },
+        notes=[
+            # Q3 10-Q has Note 3 Revenue Recognition, but omits Note 2 Accounting Policies
+            _FakeNote(
+                "Note 3 — Revenue Recognition",
+                "Standard contracts require net-30 payment terms upon annual invoicing.",
+            ),
+        ],
+    )
+    fy25_obj = _ConfigurablePeriodicObj(
+        period_of_report="2025-12-31",
+        filing_date="2026-02-20",
+        fiscal_period="FY",
+        items={
+            ("Part I", "Item 1A"): (
+                "Unchanged cybersecurity compliance risk paragraph.\n\n"
+                "We operate globally across regulated enterprise markets. GPU capacity "
+                "historically scaled smoothly with demand."
+            ),
+            ("Part II", "Item 7"): (
+                "Historical FY25 MD&A baseline that should NOT be chosen over newer Q3 10-Q."
+            ),
+        },
+        notes=[
+            _FakeNote(
+                "Note 2 — Summary of Significant Accounting Policies",
+                "We amortize deferred sales commissions over 3 years based on initial term.",
+            ),
+            _FakeNote(
+                "Note 3 — Revenue Recognition",
+                "FY25 Revenue Recognition baseline that should NOT be chosen over newer Q3 10-Q.",
+            ),
+        ],
+    )
+
+    fy26_filing = _FakeTenQFiling(
+        fy26_obj,
+        form="10-K",
+        filing_date="2027-02-18",
+        period_of_report="2026-12-31",
+        accession_number="0000789019-27-000010",
+    )
+    q3_26_filing = _FakeTenQFiling(
+        q3_26_obj,
+        form="10-Q",
+        filing_date="2026-10-30",
+        period_of_report="2026-09-30",
+        accession_number="0000789019-26-000090",
+    )
+    fy25_filing = _FakeTenQFiling(
+        fy25_obj,
+        form="10-K",
+        filing_date="2026-02-20",
+        period_of_report="2025-12-31",
+        accession_number="0000789019-26-000010",
+    )
+
+    fake_edgar = _MultiPeriodicEdgarModule(
+        tenq_filings=[q3_26_filing],
+        tenk_filings=[fy26_filing, fy25_filing],
+    )
+    monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
+
+    packet = load_live_edgar_packet("DIFFCO")
+    diff_text = packet["filing_diff_text"]
+
+    # Item 1A compared against prior FY25 10-K (unchanged paragraph omitted, prose change + new risk included)
+    assert "### Section: Part I, Item 1A — Risk Factors (10-K (Period 2026-12-31" in diff_text
+    assert "10-K (Period 2025-12-31, Filed 2026-02-20)" in diff_text
+    assert "Unchanged cybersecurity compliance risk paragraph" not in diff_text
+    assert "Take-or-pay AI hosting commitments" in diff_text
+    assert "GPU supply constraints" in diff_text
+
+    # MD&A and Note 3 compared against newer Q3 2026 10-Q (NOT stale FY25 10-K)
+    assert "Part II, Item 7 — MD&A & Critical Accounting Estimates (10-K (Period 2026-12-31, Filed 2027-02-18) vs. 10-Q (Period 2026-09-30" in diff_text
+    assert "Enterprise demand remained healthy" in diff_text
+    assert "net-120 installment billing schedules" in diff_text
+    assert "FY25 Revenue Recognition baseline" not in diff_text
+
+    # Note 2 omitted from Q3 10-Q falls back cleanly to prior FY25 10-K
+    assert "Note 2 — Summary of Significant Accounting Policies (10-K (Period 2026-12-31, Filed 2027-02-18) vs. 10-K (Period 2025-12-31" in diff_text
+    assert "amortize deferred sales commissions over 5 years" in diff_text
+
+    # Both prior Q3 10-Q and prior FY25 10-K are recorded in compared_source_filings provenance
+    compared_accs = {rec.accession_number for rec in packet["compared_source_filings"]}
+    assert compared_accs == {"0000789019-26-000090", "0000789019-26-000010"}
+    assert all(rec.description == "Prior periodic filing compared for redline diffs" for rec in packet["compared_source_filings"])
+
+
+def test_10q_diff_filters_boilerplate_risks_includes_only_new_risks_and_ignores_line_wraps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    q3_obj = _ConfigurablePeriodicObj(
+        period_of_report="2026-09-30",
+        filing_date="2026-10-30",
+        fiscal_period="Q3",
+        items={
+            ("Part II", "Item 1A"): (
+                "We face intense competition in cloud infrastructure.\n\n"
+                "NEW: EU AI Act obligations may increase European compliance expense."
+            ),
+            ("Part I", "Item 2"): (
+                # Soft line-wrap change in unchanged paragraph + real change in paragraph 2
+                "Core subscription\nrevenue remained durable across enterprise cohorts.\n\n"
+                "GAAP gross margin declined to 75.1% due to AI inference provisioning."
+            ),
+        },
+        notes=[
+            _FakeNote("Note 3 — Revenue Recognition", "Unchanged ASC 606 text."),
+            _FakeNote(
+                "Note 12 — Commitments and Contingencies",
+                "A competitor filed a patent claim seeking unspecified damages.",
+            ),
+        ],
+    )
+    q2_obj = _ConfigurablePeriodicObj(
+        period_of_report="2026-06-30",
+        filing_date="2026-07-31",
+        fiscal_period="Q2",
+        items={
+            ("Part II", "Item 1A"): (
+                "There have been no material changes from the risk factors previously disclosed in our Annual Report on Form 10-K."
+            ),
+            ("Part I", "Item 2"): (
+                "Core subscription revenue remained durable across enterprise cohorts.\n\n"
+                "GAAP gross margin remained stable at 76.4%."
+            ),
+        },
+        notes=[
+            _FakeNote("Note 3 — Revenue Recognition", "Unchanged ASC 606 text."),
+            _FakeNote("Note 8 — Restructuring", "Recorded $4M one-time severance."),
+        ],
+    )
+    fy25_obj = _ConfigurablePeriodicObj(
+        period_of_report="2025-12-31",
+        filing_date="2026-02-20",
+        fiscal_period="FY",
+        items={
+            ("Part I", "Item 1A"): (
+                "We face intense competition in cloud infrastructure.\n\n"
+                "Existing cybersecurity and data-privacy regulations apply globally."
+            ),
+        },
+    )
+
+    q3_filing = _FakeTenQFiling(
+        q3_obj, form="10-Q", filing_date="2026-10-30", period_of_report="2026-09-30", accession_number="0001-26-03"
+    )
+    q2_filing = _FakeTenQFiling(
+        q2_obj, form="10-Q", filing_date="2026-07-31", period_of_report="2026-06-30", accession_number="0001-26-02"
+    )
+    fy25_filing = _FakeTenQFiling(
+        fy25_obj, form="10-K", filing_date="2026-02-20", period_of_report="2025-12-31", accession_number="0001-26-00"
+    )
+
+    fake_edgar = _MultiPeriodicEdgarModule(
+        tenq_filings=[q3_filing, q2_filing],
+        tenk_filings=[fy25_filing],
+    )
+    monkeypatch.setenv("SEC_EDGAR_IDENTITY", "Test Analyst test@example.com")
+    monkeypatch.setattr(edgar_loader, "_import_edgar", lambda: fake_edgar)
+
+    packet = load_live_edgar_packet("QDIFF")
+    diff_text = packet["filing_diff_text"]
+
+    # 10-Q Item 1A includes ONLY the new EU AI Act risk (never flags omitted FY25 cybersecurity risk as removed!)
+    assert "NEW: EU AI Act obligations" in diff_text
+    assert "Existing cybersecurity and data-privacy regulations" not in diff_text
+    # Soft line-wrap in "Core subscription revenue..." produced zero diff
+    assert "Core subscription revenue remained durable" not in diff_text
+    # Actual MD&A edit, brand-new Note 12, and removed Note 8 are all surfaced
+    assert "GAAP gross margin declined to 75.1%" in diff_text
+    assert "[NEW FOOTNOTE]" in diff_text and "patent claim" in diff_text
+    assert "[REMOVED FOOTNOTE]" in diff_text and "Restructuring" in diff_text
+    assert {rec.accession_number for rec in packet["compared_source_filings"]} == {
+        "0001-26-02",
+        "0001-26-00",
+    }
+
