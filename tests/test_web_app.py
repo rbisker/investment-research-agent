@@ -287,17 +287,29 @@ def test_capture_console_output_logs_and_streams() -> None:
 def test_resolve_reload_enabled_defaults_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("NICEGUI_RELOAD", raising=False)
-    monkeypatch.delenv("RENDER", raising=False)
+    for var in (
+        "NICEGUI_RELOAD",
+        "RENDER",
+        "RENDER_SERVICE_ID",
+        "RENDER_INSTANCE_ID",
+        "K_SERVICE",
+        "K_REVISION",
+        "K_CONFIGURATION",
+    ):
+        monkeypatch.delenv(var, raising=False)
     assert resolve_reload_enabled() is True
 
     monkeypatch.setenv("RENDER", "true")
     assert resolve_reload_enabled() is False
 
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("K_SERVICE", "investment-research-agent")
+    assert resolve_reload_enabled() is False
+
     monkeypatch.setenv("NICEGUI_RELOAD", "true")
     assert resolve_reload_enabled() is True
 
-    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
     monkeypatch.setenv("NICEGUI_RELOAD", "false")
     assert resolve_reload_enabled() is False
 

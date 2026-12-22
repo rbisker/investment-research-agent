@@ -155,7 +155,7 @@ def serialize_research_state(state: ResearchState) -> str:
 
 
 def resolve_reload_enabled() -> bool:
-    """Enable NiceGUI/Uvicorn auto-reload locally while disabling it on Render."""
+    """Enable NiceGUI/Uvicorn auto-reload locally while disabling it on Render or Cloud Run."""
     explicit = os.getenv("NICEGUI_RELOAD")
     if explicit is not None and explicit.strip():
         normalized = explicit.strip().lower()
@@ -163,7 +163,12 @@ def resolve_reload_enabled() -> bool:
             return True
         if normalized in {"0", "false", "no", "off"}:
             return False
-    return os.getenv("RENDER", "").strip().lower() not in {"1", "true", "yes"}
+    if os.getenv("RENDER", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    return not any(
+        bool((os.getenv(var) or "").strip())
+        for var in ("RENDER_SERVICE_ID", "RENDER_INSTANCE_ID", "K_SERVICE", "K_REVISION", "K_CONFIGURATION")
+    )
 
 
 def _status_badge_color(status: str) -> str:
