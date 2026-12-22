@@ -28,6 +28,12 @@ from research_agent.tools import has_local_fixture
 
 load_dotenv(".env", override=False)
 
+ui.markdown.default_extras = {
+    "fenced-code-blocks": None,
+    "tables": None,
+    "middle-word-em": False,
+}
+
 ALLOWED_TRANSCRIPT_EXTENSIONS: tuple[str, ...] = (".md", ".txt")
 SAMPLE_MODE_LABEL = "Sample Company (Demo)"
 LIVE_MODE_LABEL = "Live SEC EDGAR Ticker"
@@ -434,12 +440,12 @@ def _render_memo_tab(
                         )
                         if verdict.supporting_evidence:
                             ui.markdown(
-                                "**Supporting:**\n"
+                                "**Supporting:**\n\n"
                                 + "\n".join(f"- {e}" for e in verdict.supporting_evidence)
                             )
                         if verdict.disconfirming_evidence:
                             ui.markdown(
-                                "**Disconfirming:**\n"
+                                "**Disconfirming:**\n\n"
                                 + "\n".join(f"- {e}" for e in verdict.disconfirming_evidence)
                             )
                         if verdict.citations:

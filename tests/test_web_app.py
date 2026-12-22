@@ -519,3 +519,22 @@ def test_abort_active_run_stops_pipeline_mid_execution() -> None:
     controller.finish()
     assert controller.active is False
 
+
+def test_markdown_default_extras_disables_middle_word_underscores() -> None:
+    import markdown2
+    from nicegui import ui
+
+    assert ui.markdown.default_extras == {
+        "fenced-code-blocks": None,
+        "tables": None,
+        "middle-word-em": False,
+    }
+    html = markdown2.markdown(
+        "cash_flow_period_basis and 9M_YTD\n\n**Supporting:**\n\n- item 1\n- item 2",
+        extras=ui.markdown.default_extras,
+    )
+    assert "<em>" not in html
+    assert "cash_flow_period_basis" in html
+    assert "<ul>" in html
+    assert "<li>item 1</li>" in html
+
