@@ -43,6 +43,7 @@ SAMPLE_COMPANIES: dict[str, str] = {
 }
 FIXTURE_TICKERS: tuple[str, ...] = tuple(SAMPLE_COMPANIES.keys())
 CONSOLE_LOG_MAX_LINES = 500
+DEFAULT_IDLE_DISCONNECT_SECONDS = 900
 _IGNORED_LOG_PREFIXES: tuple[str, ...] = (
     "nicegui",
     "uvicorn",
@@ -175,6 +176,138 @@ def resolve_reload_enabled() -> bool:
         bool((os.getenv(var) or "").strip())
         for var in ("RENDER_SERVICE_ID", "RENDER_INSTANCE_ID", "K_SERVICE", "K_REVISION", "K_CONFIGURATION")
     )
+
+
+def resolve_idle_disconnect_seconds() -> int:
+    """Return client inactivity timeout in seconds (default 900s / 15m; <=0 disables)."""
+    raw = os.getenv("IDLE_DISCONNECT_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_IDLE_DISCONNECT_SECONDS
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return DEFAULT_IDLE_DISCONNECT_SECONDS
+    return max(0, parsed)
+
+
+def build_idle_disconnect_script(timeout_seconds: int) -> str:
+    """Build browser JS that closes NiceGUI's WebSocket after ``timeout_seconds`` idle.
+
+    Disables Socket.IO auto-reconnection when triggered so left-open browser tabs
+    stop sending keepalives and let serverless containers (e.g. Cloud Run) scale to zero.
+    Pauses disconnection while a research run is active.
+    """
+    if timeout_seconds <= 0:
+        return ""
+
+    timeout_ms = timeout_seconds * 1000
+    minutes = max(1, round(timeout_seconds / 60))
+    return f"""
+        <script>
+        (() => {{
+            if (window.__idleDisconnectInitialized) return;
+            window.__idleDisconnectInitialized = true;
+
+            const IDLE_TIMEOUT_MS = {timeout_ms};
+            const ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "scroll", "touchstart", "pointerdown"];
+            let idleTimer = null;
+            let lastResetAt = 0;
+            let disconnectedForIdle = false;
+            window.__researchRunActive = false;
+
+            function showIdleOverlay() {{
+                const niceguiPopup = document.getElementById("popup");
+                if (niceguiPopup) {{
+                    niceguiPopup.ariaHidden = true;
+                    niceguiPopup.style.display = "none";
+                }}
+                if (document.getElementById("idle-disconnect-overlay")) return;
+                const overlay = document.createElement("div");
+                overlay.id = "idle-disconnect-overlay";
+                overlay.style.cssText = [
+                    "position:fixed",
+                    "inset:0",
+                    "z-index:99999",
+                    "background:rgba(15,23,42,0.78)",
+                    "display:flex",
+                    "align-items:center",
+                    "justify-content:center",
+                    "padding:16px",
+                    "backdrop-filter:blur(2px)",
+                ].join(";");
+                overlay.innerHTML = `
+                    <div style="max-width:440px;width:100%;background:#ffffff;color:#0f172a;border-radius:12px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.35);font-family:system-ui,sans-serif;text-align:center;">
+                        <h3 style="margin:0 0 8px 0;font-size:1.15rem;font-weight:700;">Session Paused Due to Inactivity</h3>
+                        <p style="margin:0 0 18px 0;font-size:0.92rem;color:#475569;line-height:1.45;">
+                            Disconnected after {minutes} minutes of inactivity so idle cloud instances can shut down cleanly.
+                        </p>
+                        <button type="button" onclick="window.location.reload()"
+                            style="background:#15803d;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-size:0.92rem;font-weight:600;cursor:pointer;">
+                            Reconnect Session
+                        </button>
+                    </div>
+                `;
+                document.body.appendChild(overlay);
+            }}
+
+            function disconnectForIdle() {{
+                if (disconnectedForIdle) return;
+                if (window.__researchRunActive) {{
+                    scheduleTimer();
+                    return;
+                }}
+                disconnectedForIdle = true;
+                for (const evt of ACTIVITY_EVENTS) {{
+                    window.removeEventListener(evt, onUserActivity, true);
+                }}
+                try {{
+                    if (window.socket) {{
+                        if (window.socket.io) {{
+                            if (typeof window.socket.io.reconnection === "function") {{
+                                window.socket.io.reconnection(false);
+                            }}
+                            if (window.socket.io.opts) {{
+                                window.socket.io.opts.reconnection = false;
+                            }}
+                        }}
+                        window.socket.disconnect();
+                    }}
+                }} catch (_err) {{
+                    // Overlay still informs the user to reload if socket closed earlier.
+                }}
+                showIdleOverlay();
+            }}
+
+            function scheduleTimer() {{
+                if (disconnectedForIdle) return;
+                if (idleTimer !== null) {{
+                    clearTimeout(idleTimer);
+                }}
+                idleTimer = setTimeout(disconnectForIdle, IDLE_TIMEOUT_MS);
+            }}
+
+            function onUserActivity() {{
+                const now = Date.now();
+                if (now - lastResetAt < 1000) return;
+                lastResetAt = now;
+                scheduleTimer();
+            }}
+
+            window.__setResearchRunActive = (active) => {{
+                window.__researchRunActive = Boolean(active);
+                if (!window.__researchRunActive) {{
+                    lastResetAt = Date.now();
+                    scheduleTimer();
+                }}
+            }};
+
+            for (const evt of ACTIVITY_EVENTS) {{
+                window.addEventListener(evt, onUserActivity, {{ capture: true, passive: true }});
+            }}
+            scheduleTimer();
+        }})();
+        </script>
+    """.strip()
 
 
 def _status_badge_color(status: str) -> str:
@@ -676,6 +809,11 @@ def research_page(client: Client) -> None:
         </style>
         """
     )
+    idle_disconnect_script = build_idle_disconnect_script(
+        resolve_idle_disconnect_seconds()
+    )
+    if idle_disconnect_script:
+        ui.add_body_html(idle_disconnect_script)
 
     with ui.header().classes("items-center justify-between px-4"):
         with ui.row().classes("items-center gap-3"):
@@ -911,6 +1049,7 @@ def research_page(client: Client) -> None:
             live_input.set_value(ticker)
 
         cancel_event = run_controller.start()
+        ui.run_javascript("window.__setResearchRunActive?.(true);")
         run_button.disable()
         abort_button.enable()
         abort_button.set_visibility(True)
@@ -1049,6 +1188,7 @@ def research_page(client: Client) -> None:
         finally:
             run_controller.finish()
             if not client.is_deleted and client.id in Client.instances:
+                ui.run_javascript("window.__setResearchRunActive?.(false);")
                 spinner.set_visibility(False)
                 abort_button.disable()
                 abort_button.set_visibility(False)

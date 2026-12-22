@@ -29,12 +29,14 @@ from research_agent.web_app import (
     SAMPLE_MODE_LABEL,
     ActiveRunController,
     _run_research_with_console,
+    build_idle_disconnect_script,
     build_run_research_kwargs,
     capture_console_output,
     decode_transcript_upload,
     extract_filing_warnings,
     format_filings_evaluated_label,
     is_sample_mode,
+    resolve_idle_disconnect_seconds,
     resolve_reload_enabled,
     resolve_target_ticker,
     serialize_research_state,
@@ -537,4 +539,27 @@ def test_markdown_default_extras_disables_middle_word_underscores() -> None:
     assert "cash_flow_period_basis" in html
     assert "<ul>" in html
     assert "<li>item 1</li>" in html
+
+
+def test_idle_disconnect_defaults_overrides_and_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IDLE_DISCONNECT_SECONDS", raising=False)
+    assert resolve_idle_disconnect_seconds() == 900
+
+    monkeypatch.setenv("IDLE_DISCONNECT_SECONDS", "1200")
+    assert resolve_idle_disconnect_seconds() == 1200
+
+    monkeypatch.setenv("IDLE_DISCONNECT_SECONDS", "0")
+    assert resolve_idle_disconnect_seconds() == 0
+
+    monkeypatch.setenv("IDLE_DISCONNECT_SECONDS", "not-a-number")
+    assert resolve_idle_disconnect_seconds() == 900
+
+    assert build_idle_disconnect_script(0) == ""
+    script = build_idle_disconnect_script(900)
+    assert "IDLE_TIMEOUT_MS = 900000" in script
+    assert "15 minutes of inactivity" in script
+    assert "window.socket.disconnect()" in script
+    assert "__setResearchRunActive" in script
 
