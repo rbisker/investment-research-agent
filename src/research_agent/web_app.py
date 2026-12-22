@@ -1,4 +1,4 @@
-"""Lightweight NiceGUI web interface for the institutional investment research agent."""
+"""Lightweight NiceGUI web interface for the Quarterly Investment Research Memo Generation Agent."""
 
 from __future__ import annotations
 
@@ -818,7 +818,7 @@ def research_page(client: Client) -> None:
     with ui.header().classes("items-center justify-between px-4"):
         with ui.row().classes("items-center gap-3"):
             drawer_btn = ui.button(icon="menu").props("flat round dense color=white")
-            ui.label("Institutional Investment Research Agent").classes("text-lg font-bold")
+            ui.label("Quarterly Investment Research Memo Generation Agent").classes("text-lg font-bold")
         with ui.row().classes("items-center gap-3"):
             ui.badge(active_model, color="secondary").classes("text-xs px-2 py-1")
             ui.switch("Dark Mode").bind_value(dark_mode)
@@ -1205,7 +1205,7 @@ def main() -> None:
     ui.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
-        title="Institutional Investment Research Agent",
+        title="Quarterly Investment Research Memo Generation Agent",
         reload=reload_enabled,
         uvicorn_reload_dirs=str(Path(__file__).resolve().parent),
         uvicorn_reload_includes="*.py",
