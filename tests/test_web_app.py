@@ -286,6 +286,126 @@ def test_capture_console_output_logs_and_streams() -> None:
     assert len(root_logger.handlers) == initial_handler_count
 
 
+def test_capture_console_output_isolates_concurrent_runs() -> None:
+    """Simultaneous runs (including LangGraph worker threads) never cross-contaminate logs."""
+    lines_a: list[str] = []
+    lines_b: list[str] = []
+    root_logger = logging.getLogger()
+    initial_handler_count = len(root_logger.handlers)
+    parent_ra = logging.getLogger("research_agent")
+    prior_ra_level = parent_ra.level
+
+    sample_fin_a = NormalizedFinancials(
+        ticker="ACME",
+        period="Q3 2026",
+        gaap_operating_income=10.5,
+        house_adjusted_ebit=10.5,
+        house_free_cash_flow=-14.2,
+        adjustments=[],
+        accounting_red_flags=[],
+    )
+    sample_fin_b = sample_fin_a.model_copy(update={"ticker": "WIDG"})
+    sample_ta_a = TranscriptAnalysis(
+        ticker="ACME",
+        overall_tone_shift="STABLE",
+        signals=[],
+        unanswered_analyst_questions=[],
+    )
+    sample_ta_b = sample_ta_a.model_copy(update={"ticker": "WIDG"})
+    sample_diff_a = FilingDiffAnalysis(
+        ticker="ACME",
+        current_filing="10-Q",
+        compared_filings=[],
+        overall_diff_risk="NONE",
+        signals=[],
+        summary="A",
+    )
+    sample_diff_b = sample_diff_a.model_copy(update={"ticker": "WIDG", "summary": "B"})
+    sample_memo_a = InvestmentMemo(
+        ticker="ACME",
+        executive_summary="A",
+        overall_thesis_status="INTACT",
+        pillar_verdicts=[],
+        key_financial_takeaways=["A"],
+        recommended_follow_up_questions=["A?"],
+    )
+    sample_memo_b = sample_memo_a.model_copy(update={"ticker": "WIDG", "executive_summary": "B"})
+
+    overlap_barrier = threading.Barrier(2, timeout=5)
+    ra_logger = logging.getLogger("research_agent.concurrent_test")
+
+    def _make_llm(label: str, fin: Any, ta: Any, diff: Any, memo: Any) -> Any:
+        class _FakeLLM:
+            model_name = f"model-{label}"
+
+            def with_structured_output(self, schema: type[BaseModel], **_kwargs: Any) -> Any:
+                class _Runner:
+                    def invoke(self, _messages: list[Any]) -> BaseModel:
+                        ra_logger.info("USER_%s running %s", label, schema.__name__)
+                        print(f"STDOUT_{label}_{schema.__name__}")
+                        if schema is NormalizedFinancials:
+                            overlap_barrier.wait()
+                            return fin
+                        if schema is TranscriptAnalysis:
+                            return ta
+                        if schema is FilingDiffAnalysis:
+                            return diff
+                        if schema is InvestmentMemo:
+                            return memo
+                        raise AssertionError(f"Unexpected schema {schema}")
+
+                return _Runner()
+
+        return _FakeLLM()
+
+    errors: list[BaseException] = []
+
+    def _worker(label: str, ticker: str, out: list[str], llm_obj: Any) -> None:
+        try:
+            _run_research_with_console(out.append, ticker, llm=llm_obj)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_a = threading.Thread(
+        target=_worker,
+        args=(
+            "ALPHA",
+            "ACME",
+            lines_a,
+            _make_llm("ALPHA", sample_fin_a, sample_ta_a, sample_diff_a, sample_memo_a),
+        ),
+    )
+    t_b = threading.Thread(
+        target=_worker,
+        args=(
+            "BETA",
+            "WIDG",
+            lines_b,
+            _make_llm("BETA", sample_fin_b, sample_ta_b, sample_diff_b, sample_memo_b),
+        ),
+    )
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=10)
+    t_b.join(timeout=10)
+
+    assert errors == []
+    assert len(root_logger.handlers) == initial_handler_count
+    assert parent_ra.level == prior_ra_level
+
+    joined_a = "\n".join(lines_a)
+    joined_b = "\n".join(lines_b)
+    assert "USER_ALPHA running NormalizedFinancials" in joined_a
+    assert "STDOUT_ALPHA_InvestmentMemo" in joined_a
+    assert "model-ALPHA" in joined_a
+    assert "BETA" not in joined_a
+
+    assert "USER_BETA running NormalizedFinancials" in joined_b
+    assert "STDOUT_BETA_InvestmentMemo" in joined_b
+    assert "model-BETA" in joined_b
+    assert "ALPHA" not in joined_b
+
+
 def test_resolve_reload_enabled_defaults_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

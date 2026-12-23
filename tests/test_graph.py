@@ -1167,6 +1167,14 @@ def test_fallback_model_resolution_and_byok_failover(
         "LLM_FINANCIAL_REASONING_EFFORT",
         "LLM_TRANSCRIPT_REASONING_EFFORT",
         "LLM_SYNTHESIS_REASONING_EFFORT",
+        "LLM_FINANCIAL_MODEL",
+        "LLM_TRANSCRIPT_MODEL",
+        "LLM_FILING_DIFF_MODEL",
+        "LLM_SYNTHESIS_MODEL",
+        "LLM_FINANCIAL_FALLBACK_MODEL",
+        "LLM_TRANSCRIPT_FALLBACK_MODEL",
+        "LLM_FILING_DIFF_FALLBACK_MODEL",
+        "LLM_SYNTHESIS_FALLBACK_MODEL",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import io
 import json
@@ -320,12 +321,16 @@ def _status_badge_color(status: str) -> str:
     }.get(status, "primary")
 
 
-class _ConsoleLogHandler(logging.Handler):
-    """Forward Python logging records to a UI console callback without UI feedback loops."""
+_CONSOLE_CALLBACK: contextvars.ContextVar[Callable[[str], None] | None] = (
+    contextvars.ContextVar("_CONSOLE_CALLBACK", default=None)
+)
 
-    def __init__(self, on_line: Callable[[str], None], level: int = logging.INFO) -> None:
+
+class _ConsoleLogHandler(logging.Handler):
+    """Route Python logging records to the active ContextVar UI console callback."""
+
+    def __init__(self, level: int = logging.INFO) -> None:
         super().__init__(level=level)
-        self._on_line = on_line
         self.setFormatter(
             logging.Formatter(
                 "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -336,20 +341,23 @@ class _ConsoleLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if record.name.startswith(_IGNORED_LOG_PREFIXES):
             return
+        callback = _CONSOLE_CALLBACK.get()
+        if callback is None:
+            return
         with contextlib.suppress(Exception):
             rendered = self.format(record)
             for line in rendered.splitlines():
                 if line.strip():
-                    self._on_line(line)
+                    callback(line)
 
 
-class _TeeTextIO(io.TextIOBase):
-    """Tee text stream output to both the underlying stream and a line callback."""
+class _ContextTeeTextIO(io.TextIOBase):
+    """Thread-safe stream tee routing each thread's lines to its ContextVar callback."""
 
-    def __init__(self, stream: Any, on_line: Callable[[str], None]) -> None:
+    def __init__(self, stream: Any) -> None:
         self._stream = stream
-        self._on_line = on_line
-        self._buffer = ""
+        self._local = threading.local()
+        self._stream_lock = threading.Lock()
 
     @property
     def encoding(self) -> str:
@@ -366,57 +374,125 @@ class _TeeTextIO(io.TextIOBase):
             return 0
         with contextlib.suppress(Exception):
             if self._stream is not None:
-                self._stream.write(s)
-        self._buffer += s
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
+                with self._stream_lock:
+                    self._stream.write(s)
+
+        buf = getattr(self._local, "buffer", "") + s
+        callback = _CONSOLE_CALLBACK.get()
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
             stripped = line.rstrip("\r")
-            if stripped:
+            if stripped and callback is not None:
                 with contextlib.suppress(Exception):
-                    self._on_line(stripped)
+                    callback(stripped)
+        self._local.buffer = buf
         return len(s)
 
     def flush(self) -> None:
         with contextlib.suppress(Exception):
             if self._stream is not None:
-                self._stream.flush()
+                with self._stream_lock:
+                    self._stream.flush()
 
     def flush_remaining(self) -> None:
-        """Emit any trailing partial line buffered without a newline."""
+        """Emit any trailing partial line buffered on the current thread without a newline."""
         self.flush()
-        trailing = self._buffer.rstrip("\r")
-        self._buffer = ""
-        if trailing:
+        trailing = getattr(self._local, "buffer", "").rstrip("\r")
+        self._local.buffer = ""
+        callback = _CONSOLE_CALLBACK.get()
+        if trailing and callback is not None:
             with contextlib.suppress(Exception):
-                self._on_line(trailing)
+                callback(trailing)
+
+
+class _ConsoleCaptureManager:
+    """Reference-counted global logger/stdio wrapper supporting concurrent runs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active_count = 0
+        self._handler: _ConsoleLogHandler | None = None
+        self._prior_levels: list[tuple[logging.Logger, int]] = []
+        self._orig_stdout: Any = None
+        self._orig_stderr: Any = None
+        self._stdout_tee: _ContextTeeTextIO | None = None
+        self._stderr_tee: _ContextTeeTextIO | None = None
+
+    def acquire(self) -> None:
+        """Install shared log handler and stream tees when the first run begins."""
+        with self._lock:
+            if self._active_count == 0:
+                root_logger = logging.getLogger()
+                handler = _ConsoleLogHandler(level=logging.INFO)
+                root_logger.addHandler(handler)
+                self._handler = handler
+
+                prior_levels: list[tuple[logging.Logger, int]] = []
+                for logger_name in _CONSOLE_CAPTURE_LOGGERS:
+                    target_logger = logging.getLogger(logger_name)
+                    prior_levels.append((target_logger, target_logger.level))
+                    if target_logger.level == logging.NOTSET or target_logger.level > logging.INFO:
+                        target_logger.setLevel(logging.INFO)
+                self._prior_levels = prior_levels
+
+                self._orig_stdout = sys.stdout
+                self._orig_stderr = sys.stderr
+                self._stdout_tee = _ContextTeeTextIO(
+                    self._orig_stdout if self._orig_stdout is not None else io.StringIO()
+                )
+                self._stderr_tee = _ContextTeeTextIO(
+                    self._orig_stderr if self._orig_stderr is not None else io.StringIO()
+                )
+                sys.stdout = self._stdout_tee
+                sys.stderr = self._stderr_tee
+            self._active_count += 1
+
+    def flush_current_thread(self) -> None:
+        """Flush buffered partial stdout/stderr lines from the current thread."""
+        if self._stdout_tee is not None:
+            self._stdout_tee.flush_remaining()
+        if self._stderr_tee is not None:
+            self._stderr_tee.flush_remaining()
+
+    def release(self) -> None:
+        """Restore global logger/stdio state once the last concurrent run exits."""
+        with self._lock:
+            if self._active_count <= 0:
+                return
+            self._active_count -= 1
+            if self._active_count == 0:
+                sys.stdout = self._orig_stdout
+                sys.stderr = self._orig_stderr
+                self._stdout_tee = None
+                self._stderr_tee = None
+                self._orig_stdout = None
+                self._orig_stderr = None
+
+                if self._handler is not None:
+                    logging.getLogger().removeHandler(self._handler)
+                    self._handler = None
+
+                for target_logger, prev_level in self._prior_levels:
+                    target_logger.setLevel(prev_level)
+                self._prior_levels = []
+
+
+_CONSOLE_MANAGER = _ConsoleCaptureManager()
 
 
 @contextlib.contextmanager
 def capture_console_output(on_line: Callable[[str], None]) -> Iterator[None]:
-    """Capture logging records and stdout/stderr lines for the active research run."""
-    root_logger = logging.getLogger()
-    handler = _ConsoleLogHandler(on_line, level=logging.INFO)
-    root_logger.addHandler(handler)
-
-    prior_levels: list[tuple[logging.Logger, int]] = []
-    for logger_name in _CONSOLE_CAPTURE_LOGGERS:
-        target_logger = logging.getLogger(logger_name)
-        prior_levels.append((target_logger, target_logger.level))
-        if target_logger.level == logging.NOTSET or target_logger.level > logging.INFO:
-            target_logger.setLevel(logging.INFO)
-
-    stdout_tee = _TeeTextIO(sys.stdout if sys.stdout is not None else io.StringIO(), on_line)
-    stderr_tee = _TeeTextIO(sys.stderr if sys.stderr is not None else io.StringIO(), on_line)
-
+    """Capture logging records and stdout/stderr lines isolated per run via ContextVar."""
+    _CONSOLE_MANAGER.acquire()
+    token = _CONSOLE_CALLBACK.set(on_line)
     try:
-        with contextlib.redirect_stdout(stdout_tee), contextlib.redirect_stderr(stderr_tee):
-            yield
+        yield
     finally:
-        stdout_tee.flush_remaining()
-        stderr_tee.flush_remaining()
-        root_logger.removeHandler(handler)
-        for target_logger, prev_level in prior_levels:
-            target_logger.setLevel(prev_level)
+        try:
+            _CONSOLE_MANAGER.flush_current_thread()
+        finally:
+            _CONSOLE_CALLBACK.reset(token)
+            _CONSOLE_MANAGER.release()
 
 
 def _run_research_with_console(
