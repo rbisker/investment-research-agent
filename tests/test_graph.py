@@ -1236,6 +1236,110 @@ def test_fallback_model_resolution_and_byok_failover(
     assert "falling back to 'google/gemini-2.5-flash'" in caplog.text
 
 
+def test_per_stage_model_and_fallback_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage model env vars override DEFAULT_MODEL / FALLBACK_MODEL selectively per node."""
+    monkeypatch.setattr(llm_client, "load_dotenv", lambda: None)
+    for var in (
+        "DEFAULT_MODEL",
+        "FALLBACK_MODEL",
+        "LLM_FALLBACK_MODEL",
+        "OPENROUTER_BASE_URL",
+        "OPENAI_API_KEY",
+        "LLM_FINANCIAL_MODEL",
+        "LLM_TRANSCRIPT_MODEL",
+        "LLM_FILING_DIFF_MODEL",
+        "LLM_SYNTHESIS_MODEL",
+        "LLM_FINANCIAL_FALLBACK_MODEL",
+        "LLM_TRANSCRIPT_FALLBACK_MODEL",
+        "LLM_FILING_DIFF_FALLBACK_MODEL",
+        "LLM_SYNTHESIS_FALLBACK_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    monkeypatch.setenv("DEFAULT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+    monkeypatch.setenv("FALLBACK_MODEL", "google/gemini-2.5-flash")
+    monkeypatch.setenv("LLM_SYNTHESIS_MODEL", "google/gemini-4-hydrogen")
+    monkeypatch.setenv("LLM_FILING_DIFF_MODEL", "google/gemini-2.5-flash-lite")
+
+    assert llm_client.resolve_model_name("financial") == "deepseek/deepseek-v4.1-flash-1017"
+    assert llm_client.resolve_model_name("transcript") == "deepseek/deepseek-v4.1-flash-1017"
+    assert llm_client.resolve_model_name("filing_diff") == "google/gemini-2.5-flash-lite"
+    assert llm_client.resolve_model_name("synthesis") == "google/gemini-4-hydrogen"
+    assert (
+        llm_client.resolve_model_name("synthesis", model="explicit/override-model")
+        == "explicit/override-model"
+    )
+
+    fin_primary, fin_fallback = llm_client._resolve_llm_with_fallback(None, stage="financial")
+    assert fin_primary.model_name == "deepseek/deepseek-v4.1-flash-1017"
+    assert fin_fallback is not None
+    assert fin_fallback.model_name == "google/gemini-2.5-flash"
+
+    syn_primary, syn_fallback = llm_client._resolve_llm_with_fallback(None, stage="synthesis")
+    assert syn_primary.model_name == "google/gemini-4-hydrogen"
+    assert syn_fallback is not None
+    assert syn_fallback.model_name == "google/gemini-2.5-flash"
+
+    # Stage fallback overrides global FALLBACK_MODEL and suppresses self-fallback.
+    monkeypatch.setenv("LLM_SYNTHESIS_FALLBACK_MODEL", "google/gemini-4-hydrogen")
+    _, suppressed = llm_client._resolve_llm_with_fallback(None, stage="synthesis")
+    assert suppressed is None
+
+    monkeypatch.setenv("LLM_SYNTHESIS_FALLBACK_MODEL", "anthropic/claude-sonnet-4")
+    _, custom_stage_fb = llm_client._resolve_llm_with_fallback(None, stage="synthesis")
+    assert custom_stage_fb is not None
+    assert custom_stage_fb.model_name == "anthropic/claude-sonnet-4"
+
+
+def test_stage_llm_model_and_reasoning_logged_to_cli_and_logger(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify node model + reasoning effort emit to CLI stdout when INFO logging is off and via INFO logger when enabled."""
+    import logging
+
+    monkeypatch.setattr(llm_client, "load_dotenv", lambda: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    monkeypatch.setenv("DEFAULT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+    monkeypatch.setenv("LLM_SYNTHESIS_MODEL", "google/gemini-4-hydrogen")
+    monkeypatch.setenv("LLM_SYNTHESIS_REASONING_EFFORT", "high")
+
+    # 1. Simulate local CLI without INFO logging enabled -> prints directly to stdout
+    ra_logger = logging.getLogger("research_agent")
+    prior_level = ra_logger.level
+    ra_logger.setLevel(logging.WARNING)
+    try:
+        llm_client._resolve_llm_with_fallback(None, stage="financial")
+        llm_client._resolve_llm_with_fallback(None, stage="synthesis")
+    finally:
+        ra_logger.setLevel(prior_level)
+
+    cli_out = capsys.readouterr().out
+    assert (
+        "[financial_analysis_node] LLM: model='deepseek/deepseek-v4.1-flash-1017', reasoning='low'"
+        in cli_out
+    )
+    assert (
+        "[thesis_synthesis_node] LLM: model='google/gemini-4-hydrogen', reasoning='high'"
+        in cli_out
+    )
+
+    # 2. Simulate web_app / INFO logger enabled -> emits via logger.info without duplicate stdout print
+    with caplog.at_level(logging.INFO, logger="research_agent.llm_client"):
+        llm_client._resolve_llm_with_fallback(None, stage="transcript")
+
+    dup_out = capsys.readouterr().out
+    assert dup_out == ""
+    assert (
+        "[transcript_analysis_node] LLM: model='deepseek/deepseek-v4.1-flash-1017', reasoning='low'"
+        in caplog.text
+    )
+
+
 def test_compute_financials_genuine_fcf_math_and_period_checks() -> None:
     """Verify unconditional FCF recomputation, sign warnings, and 3M-vs-YTD guards."""
     sbc_3m_adj = AdjustmentLineItem(

@@ -35,6 +35,24 @@ _STAGE_REASONING_ENV_VARS: dict[str, str] = {
     "filing_diff": "LLM_FILING_DIFF_REASONING_EFFORT",
     "synthesis": "LLM_SYNTHESIS_REASONING_EFFORT",
 }
+_STAGE_MODEL_ENV_VARS: dict[str, str] = {
+    "financial": "LLM_FINANCIAL_MODEL",
+    "transcript": "LLM_TRANSCRIPT_MODEL",
+    "filing_diff": "LLM_FILING_DIFF_MODEL",
+    "synthesis": "LLM_SYNTHESIS_MODEL",
+}
+_STAGE_FALLBACK_MODEL_ENV_VARS: dict[str, str] = {
+    "financial": "LLM_FINANCIAL_FALLBACK_MODEL",
+    "transcript": "LLM_TRANSCRIPT_FALLBACK_MODEL",
+    "filing_diff": "LLM_FILING_DIFF_FALLBACK_MODEL",
+    "synthesis": "LLM_SYNTHESIS_FALLBACK_MODEL",
+}
+_STAGE_NODE_LABELS: dict[str, str] = {
+    "financial": "financial_analysis_node",
+    "transcript": "transcript_analysis_node",
+    "filing_diff": "filing_diff_node",
+    "synthesis": "thesis_synthesis_node",
+}
 
 _TOKEN_LIMIT_MARKERS: tuple[str, ...] = (
     "length limit",
@@ -112,19 +130,52 @@ def resolve_reasoning_effort(
     return normalized
 
 
+def resolve_model_name(
+    stage: str | None = None,
+    *,
+    model: str | None = None,
+) -> str:
+    """Resolve the model slug for ``stage`` with explicit/stage/global precedence.
+
+    Precedence order:
+      1. Explicit ``model`` argument
+      2. Stage-specific env var (e.g. ``LLM_SYNTHESIS_MODEL``)
+      3. Global env var (``DEFAULT_MODEL``)
+      4. ``DEFAULT_MODEL_NAME``
+    """
+    if model and model.strip():
+        return model.strip()
+    stage_env_var = _STAGE_MODEL_ENV_VARS.get(stage) if stage else None
+    stage_val = os.getenv(stage_env_var) if stage_env_var else None
+    if stage_val and stage_val.strip():
+        return stage_val.strip()
+    global_val = os.getenv("DEFAULT_MODEL")
+    if global_val and global_val.strip():
+        return global_val.strip()
+    return DEFAULT_MODEL_NAME
+
+
 def resolve_fallback_model(
+    stage: str | None = None,
     *,
     primary_model: str | None = None,
     is_openrouter: bool = True,
 ) -> str | None:
     """Resolve the optional fallback model slug used when the primary model fails.
 
-    Checks ``FALLBACK_MODEL`` / ``LLM_FALLBACK_MODEL`` environment variables
-    first (treating ``none``/``off``/``false``/``disabled`` as disabled), then
-    defaults to ``DEFAULT_FALLBACK_MODEL_NAME`` on OpenRouter endpoints. Returns
-    ``None`` when no fallback is configured or if it matches ``primary_model``.
+    Checks stage-specific fallback env vars (e.g. ``LLM_SYNTHESIS_FALLBACK_MODEL``)
+    first, then ``FALLBACK_MODEL`` / ``LLM_FALLBACK_MODEL`` (treating
+    ``none``/``off``/``false``/``disabled`` as disabled), and defaults to
+    ``DEFAULT_FALLBACK_MODEL_NAME`` on OpenRouter endpoints. Returns ``None``
+    when disabled or if it matches ``primary_model``.
     """
-    explicit = os.getenv("FALLBACK_MODEL") or os.getenv("LLM_FALLBACK_MODEL")
+    stage_env_var = _STAGE_FALLBACK_MODEL_ENV_VARS.get(stage) if stage else None
+    stage_explicit = os.getenv(stage_env_var) if stage_env_var else None
+    explicit = (
+        stage_explicit
+        if stage_explicit is not None and stage_explicit.strip()
+        else (os.getenv("FALLBACK_MODEL") or os.getenv("LLM_FALLBACK_MODEL"))
+    )
     if explicit is not None:
         cleaned = explicit.strip()
         if not cleaned or cleaned.lower() in {"none", "off", "false", "disabled"}:
@@ -159,6 +210,27 @@ def _client_model_label(client: Any, default: str = "primary") -> str:
     return str(model_name) if model_name else default
 
 
+def _client_reasoning_label(client: Any) -> str:
+    """Return a readable reasoning-effort identifier for logging."""
+    extra_body = getattr(client, "extra_body", None)
+    if isinstance(extra_body, dict):
+        reasoning_cfg = extra_body.get("reasoning")
+        if isinstance(reasoning_cfg, dict) and reasoning_cfg.get("effort"):
+            return str(reasoning_cfg["effort"])
+    effort = getattr(client, "reasoning_effort", None)
+    if effort:
+        return str(effort)
+    return "default"
+
+
+def _emit_stage_llm_info(message: str) -> None:
+    """Emit node LLM config to ``logger.info`` when enabled, else stdout for CLI runs."""
+    if logger.isEnabledFor(logging.INFO):
+        logger.info("%s", message)
+    else:
+        print(message, flush=True)
+
+
 def _get_llm(
     model: str | None = None,
     temperature: float = 0.0,
@@ -173,7 +245,7 @@ def _get_llm(
     limit, timeout/retry settings, and per-stage reasoning effort.
     """
     load_dotenv()
-    resolved_model = model or os.getenv("DEFAULT_MODEL") or DEFAULT_MODEL_NAME
+    resolved_model = resolve_model_name(stage, model=model)
     api_key, base_url, is_openrouter = _resolve_provider_endpoint()
     resolved_max_tokens = (
         max_tokens
@@ -212,26 +284,38 @@ def _resolve_llm_with_fallback(
 
     When an injected ``llm`` test double or custom client is supplied, respects
     its optional ``fallback_llm`` attribute directly without reading env config.
+    Emits the active model and reasoning effort per node to the logger/console.
     """
     if llm is not None:
-        return llm, getattr(llm, "fallback_llm", None)
-
-    primary = _get_llm(stage=stage)
-    # Inspect primary's resolved base URL rather than re-reading env blindly.
-    client_base = getattr(primary, "openai_api_base", None)
-    if client_base is not None:
-        is_openrouter = _is_openrouter_endpoint(client_base)
+        primary: Any = llm
+        fallback: Any | None = getattr(llm, "fallback_llm", None)
     else:
-        _, _, is_openrouter = _resolve_provider_endpoint()
+        primary = _get_llm(stage=stage)
+        # Inspect primary's resolved base URL rather than re-reading env blindly.
+        client_base = getattr(primary, "openai_api_base", None)
+        if client_base is not None:
+            is_openrouter = _is_openrouter_endpoint(client_base)
+        else:
+            _, _, is_openrouter = _resolve_provider_endpoint()
 
-    primary_model = _client_model_label(primary, default="")
-    fallback_model = resolve_fallback_model(
-        primary_model=primary_model or None,
-        is_openrouter=is_openrouter,
+        primary_model = _client_model_label(primary, default="")
+        fallback_model = resolve_fallback_model(
+            stage,
+            primary_model=primary_model or None,
+            is_openrouter=is_openrouter,
+        )
+        fallback = _get_llm(model=fallback_model, stage=stage) if fallback_model else None
+
+    node_label = _STAGE_NODE_LABELS.get(stage, stage or "llm_node")
+    primary_label = _client_model_label(primary, default=type(primary).__name__)
+    reasoning_label = _client_reasoning_label(primary)
+    summary = (
+        f"[{node_label}] LLM: model='{primary_label}', reasoning='{reasoning_label}'"
     )
-    if not fallback_model:
-        return primary, None
-    return primary, _get_llm(model=fallback_model, stage=stage)
+    if fallback is not None:
+        summary += f", fallback='{_client_model_label(fallback, 'fallback')}'"
+    _emit_stage_llm_info(summary)
+    return primary, fallback
 
 
 def _is_token_limit_error(exc: Exception) -> bool:
@@ -458,11 +542,12 @@ def _invoke_structured[TModel: BaseModel](
             if fallback_llm is not None and not using_fallback:
                 _check_cancelled(cancel_event)
                 logger.warning(
-                    "%s primary model '%s' failed (%s); falling back to '%s'.",
+                    "%s primary model '%s' failed (%s); falling back to '%s' (reasoning='%s').",
                     schema.__name__,
                     _client_model_label(llm),
                     exc,
                     _client_model_label(fallback_llm, "fallback"),
+                    _client_reasoning_label(fallback_llm),
                 )
                 active_client = fallback_llm
                 using_fallback = True

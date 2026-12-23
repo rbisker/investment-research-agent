@@ -34,6 +34,7 @@ from research_agent.llm_client import (
     _resolve_llm_with_fallback,
     _with_bumped_max_tokens,
     resolve_fallback_model,
+    resolve_model_name,
     resolve_reasoning_effort,
 )
 from research_agent.schemas import (
@@ -72,6 +73,7 @@ __all__ = [
     "ResearchCancelledError",
     "build_research_graph",
     "resolve_fallback_model",
+    "resolve_model_name",
     "resolve_reasoning_effort",
     "run_research",
 ]

@@ -787,6 +787,7 @@ def _render_audit_tab(
 def research_page(client: Client) -> None:
     """Render the main NiceGUI research dashboard."""
     active_model = os.getenv("DEFAULT_MODEL", DEFAULT_MODEL_NAME)
+    synth_model = (os.getenv("LLM_SYNTHESIS_MODEL") or "").strip()
     dark_mode = ui.dark_mode()
 
     session_upload: dict[str, str | None] = {"filename": None, "text": None}
@@ -821,6 +822,10 @@ def research_page(client: Client) -> None:
             ui.label("Quarterly Investment Research Memo Generation Agent").classes("text-lg font-bold")
         with ui.row().classes("items-center gap-3"):
             ui.badge(active_model, color="secondary").classes("text-xs px-2 py-1")
+            if synth_model and synth_model != active_model:
+                ui.badge(f"Synthesis: {synth_model}", color="primary").classes(
+                    "text-xs px-2 py-1"
+                )
             ui.switch("Dark Mode").bind_value(dark_mode)
 
     with ui.left_drawer(value=True).classes("p-3 gap-2") as left_drawer:

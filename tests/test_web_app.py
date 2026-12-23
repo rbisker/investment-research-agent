@@ -396,6 +396,8 @@ def test_console_captures_token_bumps_retries_and_node_errors() -> None:
     assert "retrying with method='function_calling'" in combined
     assert "transcript_analysis_node failed for 'ACME'" in combined
     assert "transcript_analysis_node finished with errors" in combined
+    assert any("[financial_analysis_node] LLM:" in line for line in console_lines)
+    assert any("[thesis_synthesis_node] LLM:" in line for line in console_lines)
     assert any(pct == 100 for pct, _ in progress_events)
 
 
