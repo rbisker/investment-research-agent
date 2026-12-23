@@ -786,7 +786,8 @@ def _render_audit_tab(
 @ui.page("/")
 def research_page(client: Client) -> None:
     """Render the main NiceGUI research dashboard."""
-    active_model = os.getenv("DEFAULT_MODEL", DEFAULT_MODEL_NAME)
+    load_dotenv(".env", override=False)
+    active_model = (os.getenv("DEFAULT_MODEL") or "").strip() or DEFAULT_MODEL_NAME
     synth_model = (os.getenv("LLM_SYNTHESIS_MODEL") or "").strip()
     dark_mode = ui.dark_mode()
 
@@ -819,14 +820,29 @@ def research_page(client: Client) -> None:
     with ui.header().classes("items-center justify-between px-4"):
         with ui.row().classes("items-center gap-3"):
             drawer_btn = ui.button(icon="menu").props("flat round dense color=white")
-            ui.label("Quarterly Investment Research Memo Generation Agent").classes("text-lg font-bold")
-        with ui.row().classes("items-center gap-3"):
-            ui.badge(active_model, color="secondary").classes("text-xs px-2 py-1")
-            if synth_model and synth_model != active_model:
-                ui.badge(f"Synthesis: {synth_model}", color="primary").classes(
-                    "text-xs px-2 py-1"
+            with ui.column().classes("gap-0"):
+                ui.label("Quarterly Investment Research Memo Generation Agent").classes(
+                    "text-lg font-bold leading-tight"
                 )
-            ui.switch("Dark Mode").bind_value(dark_mode)
+                with ui.row().classes("items-center gap-1 text-xs text-blue-1 opacity-80"):
+                    ui.label("Built by Russell Bisker ·")
+                    ui.link(
+                        "GitHub",
+                        "https://github.com/rbisker/investment-research-agent",
+                        new_tab=True,
+                    ).classes("text-blue-1 underline hover:text-white")
+        with ui.row().classes("items-center gap-3"):
+            with ui.column().classes("items-end gap-1"):
+                ui.badge(f"Default LLM: {active_model}", color="secondary").classes(
+                    "text-xs px-2 py-0.5"
+                )
+                if synth_model and synth_model != active_model:
+                    ui.badge(f"Memo Synthesis LLM: {synth_model}", color="accent").classes(
+                        "text-xs px-2 py-0.5"
+                    )
+            ui.switch("Dark Mode").bind_value(dark_mode).props(
+                'color="amber" keep-color checked-icon="dark_mode" unchecked-icon="light_mode"'
+            )
 
     with ui.left_drawer(value=True).classes("p-3 gap-2") as left_drawer:
         drawer_btn.on_click(left_drawer.toggle)
