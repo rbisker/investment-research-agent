@@ -37,6 +37,7 @@ from research_agent.web_app import (
     format_filings_evaluated_label,
     is_sample_mode,
     resolve_idle_disconnect_seconds,
+    resolve_reconnect_timeout_seconds,
     resolve_reload_enabled,
     resolve_target_ticker,
     serialize_research_state,
@@ -684,4 +685,23 @@ def test_idle_disconnect_defaults_overrides_and_script(
     assert "15 minutes of inactivity" in script
     assert "window.socket.disconnect()" in script
     assert "__setResearchRunActive" in script
+
+
+def test_reconnect_timeout_defaults_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RECONNECT_TIMEOUT_SECONDS", raising=False)
+    assert resolve_reconnect_timeout_seconds() == 200.0
+
+    monkeypatch.setenv("RECONNECT_TIMEOUT_SECONDS", "300")
+    assert resolve_reconnect_timeout_seconds() == 300.0
+
+    monkeypatch.setenv("RECONNECT_TIMEOUT_SECONDS", "12.5")
+    assert resolve_reconnect_timeout_seconds() == 12.5
+
+    monkeypatch.setenv("RECONNECT_TIMEOUT_SECONDS", "-5")
+    assert resolve_reconnect_timeout_seconds() == 0.0
+
+    monkeypatch.setenv("RECONNECT_TIMEOUT_SECONDS", "invalid")
+    assert resolve_reconnect_timeout_seconds() == 200.0
 

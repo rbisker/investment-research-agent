@@ -45,6 +45,7 @@ SAMPLE_COMPANIES: dict[str, str] = {
 FIXTURE_TICKERS: tuple[str, ...] = tuple(SAMPLE_COMPANIES.keys())
 CONSOLE_LOG_MAX_LINES = 500
 DEFAULT_IDLE_DISCONNECT_SECONDS = 900
+DEFAULT_RECONNECT_TIMEOUT_SECONDS = 200.0
 _IGNORED_LOG_PREFIXES: tuple[str, ...] = (
     "nicegui",
     "uvicorn",
@@ -189,6 +190,18 @@ def resolve_idle_disconnect_seconds() -> int:
     except ValueError:
         return DEFAULT_IDLE_DISCONNECT_SECONDS
     return max(0, parsed)
+
+
+def resolve_reconnect_timeout_seconds() -> float:
+    """Return NiceGUI server reconnect wait window in seconds (default 200.0s)."""
+    raw = os.getenv("RECONNECT_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_RECONNECT_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return DEFAULT_RECONNECT_TIMEOUT_SECONDS
+    return max(0.0, parsed)
 
 
 def build_idle_disconnect_script(timeout_seconds: int) -> str:
@@ -1303,6 +1316,7 @@ def main() -> None:
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
         title="Quarterly Investment Research Memo Generation Agent",
+        reconnect_timeout=resolve_reconnect_timeout_seconds(),
         reload=reload_enabled,
         uvicorn_reload_dirs=str(Path(__file__).resolve().parent),
         uvicorn_reload_includes="*.py",
